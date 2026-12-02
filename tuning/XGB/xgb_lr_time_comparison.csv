@@ -1,0 +1,3 @@
+learning_rate,hardware,optimal_trees,val_rmse,mean_train_time_s,std_train_time_s
+0.05,GPU (CUDA),1974,0.8811313183996696,29.4242,0.1218
+0.02,GPU (CUDA),4858,0.8811304390066069,69.9895,0.188
