@@ -5,7 +5,6 @@ import json
 import os
 import sys
 import time
-import tracemalloc
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -18,13 +17,14 @@ ROOT_DIR = os.path.abspath(os.path.join(MODEL_DIR, '..', '..'))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import utils
-from utils import get_splits, evaluate, save_results
+from utils import get_splits
 from models.svm import build_model, DATASETS, BASELINE_PARAMS
 
 HISTORY_CSV = os.path.join(MODEL_DIR, 'svm_tune_history.csv')
-RESULTS_DIR = os.path.join(ROOT_DIR, 'results')
-TUNED_RESULTS_PATH = os.path.join(RESULTS_DIR, 'tuned_model_evaluation_results.csv')
+
+# Full splits during tuning (100% train eval, 100% val eval — zero sampling drift)
+TRAIN_EVAL_FRAC = 1.0
+VAL_EVAL_FRAC = 1.0
 
 # Stage 1: 2D Grid over C and loss
 STAGE1_C = [1e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2, 0.1, 1.0, 10.0]
@@ -40,14 +40,44 @@ STAGE2_SWEEPS = [
 ]
 
 
-# Compute clipped RMSE within the valid 1-5 rating range
+# Detect GPU backend (cuML / PyTorch CUDA) with automatic CPU fallback
+def setup_gpu():
+    try:
+        import cuml.accel
+        cuml.accel.install()
+        return True, "GPU (cuML CUDA acceleration)"
+    except Exception:
+        pass
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return True, f"GPU ({torch.cuda.get_device_name(0)} | PyTorch CUDA)"
+    except Exception:
+        pass
+    return False, "CPU (scikit-learn | no CUDA GPU detected)"
+
+
+USE_GPU, DEVICE_LABEL = setup_gpu()
+
+
+# Compute clipped RMSE within the valid 1-5 rating range (uses GPU if available)
 def calc_rmse(y_true, y_pred):
+    if USE_GPU:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                yt = torch.as_tensor(np.array(y_true, copy=True), device='cuda', dtype=torch.float32)
+                yp = torch.clamp(torch.as_tensor(np.asarray(y_pred), device='cuda', dtype=torch.float32), 1.0, 5.0)
+                return float(torch.sqrt(torch.mean((yt - yp) ** 2)).item())
+        except Exception:
+            pass
     return float(np.sqrt(mean_squared_error(y_true, np.clip(y_pred, 1, 5))))
 
 
-# Sample n rows with a fixed seed for faster evaluation
-def sample_rows(X, y, meta_df, n, seed=42):
-    if n is None or n >= len(y):
+# Sample a fraction of rows (0.0 to 1.0) with a fixed seed; returns full split when frac >= 1.0
+def sample_frac(X, y, meta_df, frac, seed=42):
+    n = max(int(len(y) * frac), 1)
+    if frac >= 1.0 or n >= len(y):
         return X, y, meta_df
     idx = np.random.default_rng(seed).choice(len(y), size=n, replace=False)
     X_sub = X.iloc[idx] if hasattr(X, 'iloc') else X[idx]
@@ -72,27 +102,6 @@ def log_tune_history(target_path, stage, label, train_rmse, val_rmse, fit_time, 
         if write_header:
             writer.writerow(['Stage', 'Model', 'Train RMSE', 'Val RMSE', 'Fit Time (s)', 'Parameters'])
         writer.writerow([stage, label, f'{train_rmse:.4f}', f'{val_rmse:.4f}', f'{fit_time:.2f}', json.dumps(cfg)])
-
-
-# Append evaluation metrics to a target CSV using utils.save_results
-def append_via_save_results(target_path, rows, full_params):
-    os.makedirs(os.path.dirname(target_path), exist_ok=True)
-    orig_file = utils.RESULTS_FILE
-    utils.RESULTS_FILE = target_path
-    try:
-        save_results(rows, full_params)
-    finally:
-        utils.RESULTS_FILE = orig_file
-
-
-# Remove any divider rows and keep only the latest 6 rows per model (2 datasets x 3 splits)
-def clean_tuned_csv(target_path):
-    if not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
-        return
-    df = pd.read_csv(target_path)
-    df = df[~df['Algorithm'].astype(str).str.startswith('#####')]
-    df = df.drop_duplicates(subset=['Algorithm', 'Dataset', 'Split'], keep='last')
-    df.to_csv(target_path, index=False)
 
 
 # Print a borderless pandas leaderboard table at the end of a stage
@@ -208,10 +217,10 @@ def save_stage2_plot(raw_vals, train_rmses, val_rmses, param_name, label):
 def save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, label):
     sizes, train_curve, val_curve = [], [], []
     for frac in (0.2, 0.4, 0.6, 0.8, 1.0):
-        X_part, y_part, _ = sample_rows(X_train, y_train, None, max(int(len(y_train) * frac), 100))
+        X_part, y_part, _ = sample_frac(X_train, y_train, None, frac)
         model = build_model(best_cfg)
         model.fit(X_part, y_part)
-        X_eval, y_eval, _ = sample_rows(X_part, y_part, None, 20000)
+        X_eval, y_eval, _ = sample_frac(X_part, y_part, None, TRAIN_EVAL_FRAC)
         sizes.append(len(y_part))
         train_curve.append(calc_rmse(y_eval, model.predict(X_eval)))
         val_curve.append(calc_rmse(y_val_tune, model.predict(X_val_tune)))
@@ -229,9 +238,10 @@ def save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, labe
     plt.close(fig)
 
 
-# Run staged tuning (RMSE-only on SCALED train/val), save plots, and log final train/val/test on both datasets
+# Run staged tuning (RMSE-only on SCALED train/val), save plots and tuning history CSV only
 def tune_svm():
     best_cfg = dict(BASELINE_PARAMS)
+    print(f"\n[Device] {DEVICE_LABEL}")
 
     for label, loader in DATASETS:
         if "SCALED" not in label.upper():
@@ -241,14 +251,17 @@ def tune_svm():
 
         df = loader()
         splits, meta = get_splits(df)
+        splits.pop('test', None)  # Guarantee test split cannot be accessed during tuning
+        meta.pop('test', None)
         del df
         gc.collect()
 
         X_train, y_train = splits['train']
         X_val, y_val = splits['val']
 
-        X_val_tune, y_val_tune, _ = sample_rows(X_val, y_val, meta['val'], 50000)
-        X_tr_eval, y_tr_eval, _ = sample_rows(X_train, y_train, meta['train'], 20000)
+        X_tr_eval, y_tr_eval, _ = sample_frac(X_train, y_train, meta['train'], TRAIN_EVAL_FRAC)
+        X_val_tune, y_val_tune, _ = sample_frac(X_val, y_val, meta['val'], VAL_EVAL_FRAC)
+        print(f"Split usage: Train eval = {len(y_tr_eval):,}/{len(y_train):,} ({TRAIN_EVAL_FRAC:.0%}) | Val eval = {len(y_val_tune):,}/{len(y_val):,} ({VAL_EVAL_FRAC:.0%})")
 
         # Stage 1: 2D Grid over (C, loss) — RMSE-only, test split untouched
         print("\n--- Stage 1: 2D Grid (C x loss) ---")
@@ -265,7 +278,7 @@ def tune_svm():
                 train_rmse = calc_rmse(y_tr_eval, model.predict(X_tr_eval))
                 val_rmse = calc_rmse(y_val_tune, model.predict(X_val_tune))
             except Exception as e:
-                print(f"  [loss={loss_fn:<27}  C={c_val:<7g}] SKIPPED: {e}")
+                print(f"  [loss={loss_fn:<27} | C={c_val:<7g}] SKIPPED: {e}")
                 continue
 
             log_tune_history(HISTORY_CSV, 'Stage1', label, train_rmse, val_rmse, fit_time, cfg)
@@ -277,7 +290,7 @@ def tune_svm():
                 'val_rmse': val_rmse,
                 'fit_time_s': fit_time,
             })
-            print(f"  [loss={loss_fn:<27}  C={c_val:<7g}] | Train RMSE {train_rmse:.4f} | Val RMSE {val_rmse:.4f} | Time {fit_time:5.2f}s")
+            print(f"  [loss={loss_fn:<27} | C={c_val:<7g}] | Train RMSE {train_rmse:.4f} | Val RMSE {val_rmse:.4f} | Time {fit_time:6.2f}s")
 
             if val_rmse < best_val:
                 best_val = val_rmse
@@ -323,7 +336,7 @@ def tune_svm():
                     'val_rmse': val_rmse,
                     'fit_time_s': fit_time,
                 })
-                print(f"  [{param_name:<18} | val={str(val):<8}] | Train RMSE {train_rmse:.4f} | Val RMSE {val_rmse:.4f} | Time {fit_time:5.2f}s")
+                print(f"  [{param_name:<18} | val={str(val):<8}] | Train RMSE {train_rmse:.4f} | Val RMSE {val_rmse:.4f} | Time {fit_time:6.2f}s")
 
                 if val_rmse < stage_best_val:
                     stage_best_val = val_rmse
@@ -337,47 +350,9 @@ def tune_svm():
 
         save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, label)
         print(f"\nBest SVM config (locked): {best_cfg}")
+        print(f"Saved SVM tuning history to '{HISTORY_CSV}'")
         del splits, meta, X_train, y_train, X_val, y_val
         gc.collect()
-
-    # Final evaluation of locked best_cfg on BOTH datasets across train, val, and test (all 15 metrics, 6 rows)
-    final_rows = []
-    for ds_label, ds_loader in DATASETS:
-        print(f"\n--- Final Locked Evaluation (Train/Val/Test): {ds_label} ---")
-        df = ds_loader()
-        splits, meta = get_splits(df)
-        del df
-        gc.collect()
-
-        X_train, y_train = splits['train']
-        best_model = build_model(best_cfg)
-        tracemalloc.start()
-        try:
-            start = time.time()
-            best_model.fit(X_train, y_train)
-            train_time = time.time() - start
-            _, peak_mem = tracemalloc.get_traced_memory()
-        finally:
-            if tracemalloc.is_tracing():
-                tracemalloc.stop()
-
-        rows = []
-        for split_name in ('train', 'val', 'test'):
-            if split_name not in splits:
-                continue
-            X_s, y_s = splits[split_name]
-            res = evaluate(split_name, best_model, X_s, y_s, meta[split_name])
-            res.update(model=ds_label, train_time_s=train_time, train_mem_mb=peak_mem / 1e6)
-            rows.append(res)
-
-        append_via_save_results(TUNED_RESULTS_PATH, rows, best_cfg)
-        final_rows.extend(rows)
-        del best_model, splits, meta
-        gc.collect()
-
-    clean_tuned_csv(TUNED_RESULTS_PATH)
-    print_leaderboard("FINAL SVM EVALUATION SUMMARY (ALL SPLITS)", final_rows)
-    print(f"\nSaved SVM to '{TUNED_RESULTS_PATH}'")
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import argparse
 import gc
 import os
 import sys
@@ -37,7 +38,7 @@ TUNED_SVM_CFG = {
     'dual': False,
     'C': 0.001,
     'epsilon': 0.0,
-    'tol': 1e-6,
+    'tol': 1e-4,
     'fit_intercept': True,
     'intercept_scaling': 1.0,
     'max_iter': 10,
@@ -45,9 +46,9 @@ TUNED_SVM_CFG = {
 
 TUNED_SVD_CFG = {
     **svd_mod.SVD_BASELINE,
-    'n_components': 50,
+    'n_components': 55,
     'n_iter': 1,
-    'n_oversamples': 5,
+    'n_oversamples': 10,
 }
 
 TUNED_RIDGE_CFG = {
@@ -113,7 +114,6 @@ def compute_complexity_sweep(
     with warnings.catch_warnings():
         warnings.simplefilter('ignore', ConvergenceWarning)
         for val, lbl in zip(param_values, param_labels):
-            # Baseline with controlled variable varied
             m_base = build_baseline_fn(val)
             m_base.fit(X_tr, y_tr)
             base_tr_pred = NoSelfTrainWrapper(m_base, y_tr) if knn_no_self_train else m_base
@@ -121,7 +121,6 @@ def compute_complexity_sweep(
             b_va = calc_rmse(y_val, m_base.predict(X_val))
             del m_base
 
-            # Tuned with controlled variable varied
             m_tuned = build_tuned_fn(val)
             m_tuned.fit(X_tr, y_tr)
             tuned_tr_pred = NoSelfTrainWrapper(m_tuned, y_tr) if knn_no_self_train else m_tuned
@@ -155,7 +154,6 @@ def draw_complexity_ax(ax, data, x_label, zoom_slice=None, zoom_title=None):
     b_tr, b_val = data['base_tr'], data['base_val']
     t_tr, t_val = data['tuned_tr'], data['tuned_val']
 
-    # Match sketch legend: dotted = Baseline, solid = Tuned; blue = Val, orange = Train
     ax.plot(x, b_val, label='Baseline Validation', color='#2E86C1', linestyle=':', marker='s', linewidth=2.0)
     ax.plot(x, b_tr, label='Baseline Train', color='#F39C12', linestyle=':', marker='o', linewidth=1.8)
     ax.plot(x, t_val, label='Tuned Validation', color='#1B4F72', linestyle='-', marker='s', linewidth=2.2)
@@ -184,11 +182,14 @@ def draw_complexity_ax(ax, data, x_label, zoom_slice=None, zoom_title=None):
         all_vals = b_tr + b_val + t_tr + t_val
         y_min, y_max = min(all_vals), max(all_vals)
         y_span = max(y_max - y_min, 0.05)
-        ax.set_ylim(y_min - y_span * 0.08, y_max + y_span * 0.16)
+
+        is_svd = 'SVD' in data['title']
+        ax.set_ylim(y_min - y_span * 0.08, y_max + y_span * (0.52 if is_svd else 0.16))
         ax.legend(loc='upper left', fontsize=7.6, framealpha=0.92)
 
-        # Place inset zoom box in the open middle-left area above the k=100..10 curves
-        axins = ax.inset_axes([0.09, 0.24, 0.52, 0.39])
+        zoom_rect = [0.54, 0.58, 0.43, 0.36] if is_svd else [0.09, 0.24, 0.52, 0.39]
+        axins = ax.inset_axes(zoom_rect)
+
         xz = x[start_i:end_i]
         axins.plot(xz, b_val[start_i:end_i], color='#2E86C1', linestyle=':', marker='s', linewidth=1.8, markersize=4.5)
         axins.plot(xz, b_tr[start_i:end_i], color='#F39C12', linestyle=':', marker='o', linewidth=1.6, markersize=4.5)
@@ -225,91 +226,158 @@ def save_single_complexity_plot(data, x_label, out_filename, zoom_slice=None, zo
     print(f"Saved plot -> {out_path}")
 
 
-def run_for_dataset(ds_key, ds_title, loader):
+def _cache_path(ds_key):
+    return os.path.join(PLOT_DIR, f'.cache_{ds_key}.npz')
+
+
+def _save_model_cache(ds_key, prefix, data):
+    path = _cache_path(ds_key)
+    existing = dict(np.load(path, allow_pickle=True)) if os.path.exists(path) else {}
+    existing[f'{prefix}_title'] = np.array(data['title'], dtype=object)
+    existing[f'{prefix}_labels'] = np.array(data['labels'], dtype=object)
+    existing[f'{prefix}_base_tr'] = np.array(data['base_tr'], dtype=np.float64)
+    existing[f'{prefix}_base_val'] = np.array(data['base_val'], dtype=np.float64)
+    existing[f'{prefix}_tuned_tr'] = np.array(data['tuned_tr'], dtype=np.float64)
+    existing[f'{prefix}_tuned_val'] = np.array(data['tuned_val'], dtype=np.float64)
+    np.savez(path, **existing)
+
+
+def _load_model_cache(ds_key, prefix):
+    path = _cache_path(ds_key)
+    if not os.path.exists(path):
+        return None
+    npz = np.load(path, allow_pickle=True)
+    if f'{prefix}_labels' not in npz:
+        return None
+    return {
+        'title': str(npz[f'{prefix}_title'].item()),
+        'labels': [str(v) for v in npz[f'{prefix}_labels'].tolist()],
+        'base_tr': npz[f'{prefix}_base_tr'].tolist(),
+        'base_val': npz[f'{prefix}_base_val'].tolist(),
+        'tuned_tr': npz[f'{prefix}_tuned_tr'].tolist(),
+        'tuned_val': npz[f'{prefix}_tuned_val'].tolist(),
+    }
+
+
+def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'knn')):
     print(f"\n================ DATASET: {ds_title} ================")
-    df = loader()
-    splits, _ = get_splits(df)
-    del df
-    gc.collect()
+    need_data = any(m in selected_models for m in ('svm', 'svd', 'knn'))
+    X_train = y_train = X_val = y_val = None
 
-    X_train, y_train = splits['train']
-    X_val, y_val = splits['val']
+    if need_data:
+        df = loader()
+        splits, _ = get_splits(df)
+        splits.pop('test', None)
+        del df
+        gc.collect()
+        X_train, y_train = splits['train']
+        X_val, y_val = splits['val']
 
-    X_knn_tr, y_knn_tr = sample_rows(X_train, y_train, 100000)
-    X_knn_val, y_knn_val = sample_rows(X_val, y_val, 25000)
-
-    # 1. SVM: C (simple -> complex)
-    svm_data = compute_complexity_sweep(
-        model_title=f'SVM (LinearSVR) - {ds_title}',
-        param_values=[1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0],
-        param_labels=['1e-5', '1e-4', '1e-3', '1e-2', '0.1', '1', '10'],
-        build_baseline_fn=lambda c: svm_mod.build_model({**svm_mod.BASELINE_PARAMS, 'C': c}),
-        build_tuned_fn=lambda c: svm_mod.build_model({**TUNED_SVM_CFG, 'C': c}),
-        X_tr=X_train,
-        y_tr=y_train,
-        X_val=X_val,
-        y_val=y_val,
-    )
     svm_xlabel = 'Regularization C (simple -> complex)'
-    save_single_complexity_plot(svm_data, svm_xlabel, f'{ds_key}_svm_complexity_comparison.png')
-
-    # 2. SVD: n_components (simple -> complex)
-    max_comp = X_train.shape[1] - 1
-    svd_comp_vals = [c for c in [2, 5, 10, 20, 30, 40, 50, 55] if c <= max_comp]
-    svd_data = compute_complexity_sweep(
-        model_title=f'SVD (TruncatedSVD + Ridge) - {ds_title}',
-        param_values=svd_comp_vals,
-        param_labels=[str(c) for c in svd_comp_vals],
-        build_baseline_fn=lambda n: svd_mod.build_model({**svd_mod.SVD_BASELINE, 'n_components': n}, svd_mod.RIDGE_BASELINE),
-        build_tuned_fn=lambda n: svd_mod.build_model({**TUNED_SVD_CFG, 'n_components': n}, TUNED_RIDGE_CFG),
-        X_tr=X_train,
-        y_tr=y_train,
-        X_val=X_val,
-        y_val=y_val,
-    )
     svd_xlabel = 'Number of SVD components (simple -> complex)'
-    save_single_complexity_plot(svd_data, svd_xlabel, f'{ds_key}_svd_complexity_comparison.png')
-
-    # 3. KNN: n_neighbors k (large -> small = simple -> complex) with inset zoom
-    knn_k_vals = [100, 75, 50, 30, 20, 10, 5, 3, 1]
-    knn_data = compute_complexity_sweep(
-        model_title=f'KNN (KNeighborsRegressor) - {ds_title}',
-        param_values=knn_k_vals,
-        param_labels=[str(k) for k in knn_k_vals],
-        build_baseline_fn=lambda k: knn_mod.build_model({**knn_mod.BASELINE_PARAMS, 'n_neighbors': k}),
-        build_tuned_fn=lambda k: knn_mod.build_model({**TUNED_KNN_CFG, 'n_neighbors': k}),
-        X_tr=X_knn_tr,
-        y_tr=y_knn_tr,
-        X_val=X_knn_val,
-        y_val=y_knn_val,
-        eval_train_cap=20000,
-        knn_no_self_train=True,
-    )
     knn_xlabel = 'Number of neighbours k (simple -> complex)'
-    knn_zoom = (0, 6)  # k = 100, 75, 50, 30, 20, 10
+    knn_zoom = (0, 6)
     knn_zoom_title = 'Zoom: k = 100 to 10 (RMSE)'
-    save_single_complexity_plot(
-        knn_data, knn_xlabel, f'{ds_key}_knn_complexity_comparison.png',
-        zoom_slice=knn_zoom, zoom_title=knn_zoom_title,
-    )
 
-    # 4. Combined 1x3 figure for this dataset
-    fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.6))
-    draw_complexity_ax(axes[0], svm_data, svm_xlabel)
-    draw_complexity_ax(axes[1], svd_data, svd_xlabel)
-    draw_complexity_ax(axes[2], knn_data, knn_xlabel, zoom_slice=knn_zoom, zoom_title=knn_zoom_title)
-    fig.suptitle(f'Model Complexity Curves ({ds_title}): Baseline (Default) vs Tuned', fontsize=13.5, fontweight='bold')
-    plt.tight_layout(rect=[0, 0, 1, 0.94])
-    combined_path = os.path.join(PLOT_DIR, f'{ds_key}_all_models_complexity_comparison.png')
-    plt.savefig(combined_path, dpi=150)
-    plt.close(fig)
-    print(f"Saved combined plot -> {combined_path}")
+    # 1. SVM
+    if 'svm' in selected_models:
+        svm_data = compute_complexity_sweep(
+            model_title=f'SVM (LinearSVR) - {ds_title}',
+            param_values=[1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0],
+            param_labels=['1e-5', '1e-4', '1e-3', '1e-2', '0.1', '1', '10'],
+            build_baseline_fn=lambda c: svm_mod.build_model({**svm_mod.BASELINE_PARAMS, 'C': c}),
+            build_tuned_fn=lambda c: svm_mod.build_model({**TUNED_SVM_CFG, 'C': c}),
+            X_tr=X_train, y_tr=y_train, X_val=X_val, y_val=y_val,
+        )
+        _save_model_cache(ds_key, 'svm', svm_data)
+        save_single_complexity_plot(svm_data, svm_xlabel, f'{ds_key}_svm_complexity_comparison.png')
+    else:
+        svm_data = _load_model_cache(ds_key, 'svm')
 
-    del splits, X_train, y_train, X_val, y_val, X_knn_tr, y_knn_tr, X_knn_val, y_knn_val
-    gc.collect()
+    # 2. SVD (capped at X_train.shape[1] - 1)
+    if 'svd' in selected_models:
+        max_comp = X_train.shape[1] - 1
+        print(f"  [SVD] X_train features = {X_train.shape[1]}, max valid n_components = {max_comp}")
+        svd_comp_vals = sorted(set([c for c in [2, 5, 10, 20, 30, 40, 50, 55, 56, 57, 58, 59] if c <= max_comp] + [max_comp]))
+        svd_data = compute_complexity_sweep(
+            model_title=f'SVD (TruncatedSVD + Ridge) - {ds_title}',
+            param_values=svd_comp_vals,
+            param_labels=[str(c) for c in svd_comp_vals],
+            build_baseline_fn=lambda n: svd_mod.build_model({**svd_mod.SVD_BASELINE, 'n_components': n}, svd_mod.RIDGE_BASELINE),
+            build_tuned_fn=lambda n: svd_mod.build_model({**TUNED_SVD_CFG, 'n_components': n}, TUNED_RIDGE_CFG),
+            X_tr=X_train, y_tr=y_train, X_val=X_val, y_val=y_val,
+        )
+        _save_model_cache(ds_key, 'svd', svd_data)
+    else:
+        svd_data = _load_model_cache(ds_key, 'svd')
+
+    if svd_data is not None:
+        n_svd = len(svd_data['labels'])
+        svd_zoom_start = svd_data['labels'].index('30') if '30' in svd_data['labels'] else min(3, max(0, n_svd - 1))
+        svd_zoom = (svd_zoom_start, n_svd)
+        svd_zoom_title = f"Zoom: k = {svd_data['labels'][svd_zoom_start]} to {svd_data['labels'][-1]} (RMSE)"
+        if 'svd' in selected_models:
+            save_single_complexity_plot(
+                svd_data, svd_xlabel, f'{ds_key}_svd_complexity_comparison.png',
+                zoom_slice=svd_zoom, zoom_title=svd_zoom_title,
+            )
+    else:
+        svd_zoom = svd_zoom_title = None
+
+    # 3. KNN
+    if 'knn' in selected_models:
+        X_knn_tr, y_knn_tr = sample_rows(X_train, y_train, 100000)
+        X_knn_val, y_knn_val = sample_rows(X_val, y_val, 25000)
+        knn_k_vals = [100, 75, 50, 30, 20, 10, 5, 3, 1]
+        knn_data = compute_complexity_sweep(
+            model_title=f'KNN (KNeighborsRegressor) - {ds_title}',
+            param_values=knn_k_vals,
+            param_labels=[str(k) for k in knn_k_vals],
+            build_baseline_fn=lambda k: knn_mod.build_model({**knn_mod.BASELINE_PARAMS, 'n_neighbors': k}),
+            build_tuned_fn=lambda k: knn_mod.build_model({**TUNED_KNN_CFG, 'n_neighbors': k}),
+            X_tr=X_knn_tr, y_tr=y_knn_tr, X_val=X_knn_val, y_val=y_knn_val,
+            eval_train_cap=20000, knn_no_self_train=True,
+        )
+        _save_model_cache(ds_key, 'knn', knn_data)
+        save_single_complexity_plot(
+            knn_data, knn_xlabel, f'{ds_key}_knn_complexity_comparison.png',
+            zoom_slice=knn_zoom, zoom_title=knn_zoom_title,
+        )
+        del X_knn_tr, y_knn_tr, X_knn_val, y_knn_val
+    else:
+        knn_data = _load_model_cache(ds_key, 'knn')
+
+    # 4. Combined 1x3 figure (uses cached arrays for models not re-swept)
+    if all(d is not None for d in (svm_data, svd_data, knn_data)):
+        fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.6))
+        draw_complexity_ax(axes[0], svm_data, svm_xlabel)
+        draw_complexity_ax(axes[1], svd_data, svd_xlabel, zoom_slice=svd_zoom, zoom_title=svd_zoom_title)
+        draw_complexity_ax(axes[2], knn_data, knn_xlabel, zoom_slice=knn_zoom, zoom_title=knn_zoom_title)
+        fig.suptitle(f'Model Complexity Curves ({ds_title}): Baseline (Default) vs Tuned', fontsize=13.5, fontweight='bold')
+        plt.tight_layout(rect=[0, 0, 1, 0.94])
+        combined_path = os.path.join(PLOT_DIR, f'{ds_key}_all_models_complexity_comparison.png')
+        plt.savefig(combined_path, dpi=150)
+        plt.close(fig)
+        print(f"Saved combined plot -> {combined_path}")
+    else:
+        print("  [Skipped combined plot] Run once with all 3 models (default) first to build cache.")
+
+    if need_data:
+        del splits, X_train, y_train, X_val, y_val
+        gc.collect()
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        '--models',
+        nargs='+',
+        default=['svm', 'svd', 'knn'],
+        choices=['svm', 'svd', 'knn'],
+        help='Models to sweep (default: all)',
+    )
+    args = parser.parse_args()
+
     for label, loader in svm_mod.DATASETS:
         upper = label.upper()
         if 'SCALED' in upper:
@@ -319,7 +387,7 @@ def main():
         else:
             ds_key = label.lower().replace(' ', '_')
             ds_title = label
-        run_for_dataset(ds_key, ds_title, loader)
+        run_for_dataset(ds_key, ds_title, loader, selected_models=args.models)
 
 
 if __name__ == '__main__':
