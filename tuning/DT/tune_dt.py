@@ -1,8 +1,6 @@
 import datetime
 import json
 import os
-import time
-import tracemalloc
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -19,8 +17,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PLOTS_DIR = os.path.join(BASE_DIR, 'plot')
 HISTORY_FILE = os.path.join(BASE_DIR, 'dt_tune_history.csv')
 os.makedirs(PLOTS_DIR, exist_ok=True)
-
-utils.RESULTS_FILE = os.path.join('results', 'tuned_model_evaluation_results.csv')
 
 # Baseline parameters (Official scikit-learn defaults; Breiman et al., 1984; Pedregosa et al., 2011)
 BASELINE_PARAMS = {
@@ -69,24 +65,10 @@ def save_history(rows):
     df_hist.to_csv(HISTORY_FILE, mode='a', header=write_header, index=False)
 
 
-def remove_previous_model_rows(results_path, model_name="DT_scaled"):
-    """Remove any older rows for DT_scaled so the final results CSV stays clean."""
-    if os.path.exists(results_path):
-        try:
-            existing = pd.read_csv(results_path)
-            if 'model' in existing.columns and (existing['model'] == model_name).any():
-                existing = existing[existing['model'] != model_name]
-                existing.to_csv(results_path, index=False)
-                print(f"  [Info] Cleared previous '{model_name}' rows from {results_path}")
-        except Exception:
-            pass
-
-
 def _parsimony_key(param_name, val):
     """Break 4-decimal Val RMSE ties by preferring the simpler / more regularized tree."""
     if param_name == 'max_depth':
-        return float('inf') if val is None else float(val)   # shallower depth is simpler
-    # Larger min_samples_leaf, min_samples_split, or ccp_alpha yields fewer leaves
+        return float('inf') if val is None else float(val)
     return -float(val)
 
 
@@ -195,7 +177,7 @@ def plot_learning_curve(best_params, X_train_raw, y_train, X_val_raw, y_val,
 
 def tune_dt():
     df = load_ratings_scaled()
-    splits, meta = utils.get_splits(df)
+    splits, _ = utils.get_splits(df)
 
     X_train_raw, y_train = splits['train']
     X_val_raw, y_val = splits['val']
@@ -241,7 +223,6 @@ def tune_dt():
                 'Params Snapshot': json.dumps(test_p, default=str),
             })
 
-        # Select lowest 4-decimal Val RMSE; break ties by simpler/more regularized tree
         best_idx = min(
             range(len(va_list)),
             key=lambda i: (round(va_list[i], 4), _parsimony_key(param_name, candidates[i]), i),
@@ -265,13 +246,9 @@ def tune_dt():
     base_tr, base_va = eval_params(current_params)
     print(f"  [Baseline] Train={base_tr:.4f} | Val={base_va:.4f}")
 
-    # Stage 1: Tree depth
     run_stage(1, 'max_depth', [5, 8, 10, 12, 15, 20, 25, 30])
-
-    # Stage 2: Minimum leaf size
     run_stage(2, 'min_samples_leaf', [1, 5, 10, 20, 50, 100, 200])
 
-    # Stage 3: Minimum split size (strictly >= 2 * min_samples_leaf so every candidate is active)
     best_leaf = current_params['min_samples_leaf']
     if best_leaf == 1:
         split_candidates = [2, 10, 20, 50, 100, 200]
@@ -280,42 +257,19 @@ def tune_dt():
         split_candidates = [base_split, base_split * 2, base_split * 3, base_split * 5, base_split * 10]
     run_stage(3, 'min_samples_split', split_candidates)
 
-    # Stage 4: Cost-complexity post-pruning
     run_stage(4, 'ccp_alpha', [0.0, 1e-6, 1e-5, 5e-5, 1e-4, 5e-4])
 
     save_history(history_rows)
     plot_combined_stages(stage_results)
 
     best_params = current_params.copy()
-    print(f"\nSaved tuning history to {HISTORY_FILE}")
-    print(f"Final Best DT Params: {best_params}")
-
-    # Final fit (train/val only — strict split segregation)
-    final_model = DecisionTreeRegressor(**best_params)
-    tracemalloc.start()
-    t0 = time.time()
-    final_model.fit(X_train, y_train)
-    train_time = time.time() - t0
-    _, peak_mem = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    train_mem_mb = peak_mem / 1e6
-
-    final_train_rmse = rmse_score(y_train, final_model.predict(X_train))
-    final_val_rmse = rmse_score(y_val, final_model.predict(X_val))
+    final_train_rmse, final_val_rmse = eval_params(best_params)
     plot_learning_curve(best_params, X_train_raw, y_train, X_val_raw, y_val,
                         final_train_rmse, final_val_rmse)
 
-    rows = []
-    for split_name, (X, y) in [('train', (X_train, y_train)), ('val', (X_val, y_val))]:
-        res = utils.evaluate(split_name, final_model, X, y, meta[split_name])
-        res['model'] = "DT_scaled"
-        res['train_time_s'] = train_time
-        res['train_mem_mb'] = train_mem_mb
-        rows.append(res)
-
-    remove_previous_model_rows(utils.RESULTS_FILE, model_name="DT_scaled")
-    utils.save_results(rows, best_params)
-    print(f"Saved tuned DT results to {utils.RESULTS_FILE}")
+    print(f"\nSaved tuning history to {HISTORY_FILE}")
+    print(f"Final Best DT Params: {best_params}")
+    print("Tuning complete. Run test_dt.py to evaluate across train, val, and test splits.")
 
 
 if __name__ == "__main__":

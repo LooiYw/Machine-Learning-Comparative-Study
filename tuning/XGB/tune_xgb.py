@@ -1,8 +1,6 @@
 import datetime
 import json
 import os
-import time
-import tracemalloc
 import matplotlib
 matplotlib.use('Agg')
 from matplotlib.patches import Patch
@@ -19,8 +17,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PLOTS_DIR = os.path.join(BASE_DIR, 'plot')
 HISTORY_FILE = os.path.join(BASE_DIR, 'xgb_tune_history.csv')
 os.makedirs(PLOTS_DIR, exist_ok=True)
-
-utils.RESULTS_FILE = os.path.join('results', 'tuned_model_evaluation_results.csv')
 
 # Baseline parameters (Official XGBoost defaults; Chen & Guestrin, 2016)
 BASELINE_PARAMS = {
@@ -71,26 +67,13 @@ def save_history(rows):
         try:
             existing_cols = pd.read_csv(HISTORY_FILE, nrows=0).columns.tolist()
             if existing_cols != df_hist.columns.tolist():
-                backup = HISTORY_FILE.replace('.csv', '_optuna_backup.csv')
+                backup = HISTORY_FILE.replace('.csv', '_old_backup.csv')
                 os.replace(HISTORY_FILE, backup)
                 print(f"  [Info] Backed up old CSV format to {backup}")
         except Exception:
             pass
     write_header = not os.path.exists(HISTORY_FILE)
     df_hist.to_csv(HISTORY_FILE, mode='a', header=write_header, index=False)
-
-
-def remove_previous_model_rows(results_path, model_name="XGB_scaled"):
-    """Remove any older rows for XGB_scaled so the final results CSV stays clean."""
-    if os.path.exists(results_path):
-        try:
-            existing = pd.read_csv(results_path)
-            if 'model' in existing.columns and (existing['model'] == model_name).any():
-                existing = existing[existing['model'] != model_name]
-                existing.to_csv(results_path, index=False)
-                print(f"  [Info] Cleared previous '{model_name}' rows from {results_path}")
-        except Exception:
-            pass
 
 
 def _draw_stage_panel(ax, stage_num, param_name, values, tr_list, va_list, best_idx):
@@ -368,7 +351,7 @@ def plot_learning_curve(best_params, X_train, y_train, X_val, y_val,
 
 def tune_xgb():
     df = load_ratings_scaled()
-    splits, meta = utils.get_splits(df)
+    splits, _ = utils.get_splits(df)
 
     X_train, y_train = splits['train']
     X_val, y_val = splits['val']
@@ -417,7 +400,6 @@ def tune_xgb():
                 'Params Snapshot': json.dumps(snapshot, default=str),
             })
 
-        # Select lowest 4-decimal Val RMSE; break ties by fewest trees (parsimony / efficiency)
         best_idx = min(
             range(len(va_list)),
             key=lambda i: (round(va_list[i], 4), tree_list[i], i),
@@ -447,14 +429,12 @@ def tune_xgb():
     base_tr, base_va, _ = eval_params(current_params)
     print(f"  [Baseline] Train={base_tr:.4f} | Val={base_va:.4f}")
 
-    # Stages 1-5: Strictly start from BASELINE_PARAMS (n_estimators=100, learning_rate=0.3)
     run_stage(1, 'max_depth', [4, 6, 8, 10, 12, 14])
     run_stage(2, 'min_child_weight', [1, 3, 5, 10, 20, 50])
     run_stage(3, 'colsample_bytree', [0.3, 0.45, 0.6, 0.8, 1.0])
     run_stage(4, 'subsample', [0.6, 0.7, 0.8, 0.9, 1.0])
     run_stage(5, 'reg_lambda', [0.1, 1.0, 3.0, 10.0, 30.0])
 
-    # Stage 6: Unlock n_estimators up to 5000 with early stopping (patience=100)
     current_params['n_estimators'] = 5000
     current_params['early_stopping_rounds'] = 100
     current_params['eval_metric'] = 'rmse'
@@ -465,41 +445,16 @@ def tune_xgb():
     plot_stage6_lr_trees_bar(stage6_res, patience=current_params['early_stopping_rounds'])
 
     best_params = current_params.copy()
-    print(f"\nSaved tuning history to {HISTORY_FILE}")
-
-    # Final fit (timed cleanly with val-only eval_set and early stopping active)
-    final_model = XGBRegressor(**best_params)
-    tracemalloc.start()
-    t0 = time.time()
-    final_model.fit(X_train, y_train, eval_set=[(X_val, y_val)], verbose=False)
-    train_time = time.time() - t0
-    _, peak_mem = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-    train_mem_mb = peak_mem / 1e6
-
-    best_trees = int(getattr(final_model, 'best_iteration', best_params['n_estimators'] - 1)) + 1
+    final_train_rmse, final_val_rmse, best_trees = eval_params(best_params)
     logged_best_params = {**best_params, 'optimal_n_estimators': best_trees}
-    print(f"Final Best XGB Params (Optimal Trees={best_trees}): {logged_best_params}")
 
-    # Automatically generate the full 1..5000 curve showing the early-stopping point
     plot_early_stopping_curve(best_params, X_train, y_train, X_val, y_val, best_tree=best_trees)
-
-    final_train_rmse = rmse_score(y_train, final_model.predict(X_train))
-    final_val_rmse = rmse_score(y_val, final_model.predict(X_val))
     plot_learning_curve(best_params, X_train, y_train, X_val, y_val,
                         final_train_rmse, final_val_rmse)
 
-    rows = []
-    for split_name, (X, y) in [('train', (X_train, y_train)), ('val', (X_val, y_val))]:
-        res = utils.evaluate(split_name, final_model, X, y, meta[split_name])
-        res['model'] = "XGB_scaled"
-        res['train_time_s'] = train_time
-        res['train_mem_mb'] = train_mem_mb
-        rows.append(res)
-
-    remove_previous_model_rows(utils.RESULTS_FILE, model_name="XGB_scaled")
-    utils.save_results(rows, logged_best_params)
-    print(f"Saved tuned XGB results to {utils.RESULTS_FILE}")
+    print(f"\nSaved tuning history to {HISTORY_FILE}")
+    print(f"Final Best XGB Params (Optimal Trees={best_trees}): {logged_best_params}")
+    print("Tuning complete. Run test_xgb.py to evaluate across train, val, and test splits.")
 
 
 if __name__ == "__main__":
