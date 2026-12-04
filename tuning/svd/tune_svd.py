@@ -18,7 +18,7 @@ if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
 from utils import get_splits
-from models.svd import build_model, DATASETS, SVD_BASELINE, RIDGE_BASELINE
+from models.svd import build_model, DATASETS, SVD_BASELINE, RIDGE_BASELINE, POLY_DEFAULTS
 
 HISTORY_CSV = os.path.join(MODEL_DIR, 'svd_tune_history.csv')
 
@@ -26,9 +26,12 @@ HISTORY_CSV = os.path.join(MODEL_DIR, 'svd_tune_history.csv')
 TRAIN_EVAL_FRAC = 1.0
 VAL_EVAL_FRAC = 1.0
 
-# Stage 1: 2D Grid over n_components and alpha
-STAGE1_COMPONENTS = [2, 5, 10, 20, 30, 40, 50, 55]
+# Stage 1: 2D Grid over n_components and alpha (with fixed degree-2 polynomial expansion)
+STAGE1_COMPONENTS = [2, 5, 10, 15, 20, 25, 30, 40, 50, 55]
 STAGE1_ALPHAS = [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0, 5000.0, 20000.0, 100000.0]
+
+# Standard sklearn practice when pairing PolynomialFeatures with Ridge (avoids redundant bias column)
+POLY_TUNED = {**POLY_DEFAULTS, 'include_bias': False}
 
 # Stage 2: Sequential refinement
 STAGE2_SWEEPS = [
@@ -114,13 +117,12 @@ def print_leaderboard(title, records, sort_by=None):
         print(df_out.to_string(index=False))
 
 
-# Plot Stage 1 multi-line validation RMSE sensitivity chart with inset zoom
+# Plot Stage 1 multi-line validation RMSE sensitivity chart
 def save_svd_2d_sensitivity(grid_records, label):
     comps = sorted({r['n_components'] for r in grid_records})
     fig, ax = plt.subplots(figsize=(9.6, 5.8))
     best_overall = min(grid_records, key=lambda r: r['val_rmse'])
     all_vals = []
-    color_map = {}
 
     for comp in comps:
         pts = sorted([(r['alpha'], r['val_rmse']) for r in grid_records if r['n_components'] == comp])
@@ -137,7 +139,6 @@ def save_svd_2d_sensitivity(grid_records, label):
             linewidth=1.6,
             label=f'k={comp} (best={rmses[min_idx]:.4f})'
         )
-        color_map[comp] = line.get_color()
         ax.plot(
             alphas[min_idx],
             rmses[min_idx],
@@ -153,55 +154,17 @@ def save_svd_2d_sensitivity(grid_records, label):
     ymin, ymax = min(all_vals), max(all_vals)
     span = max(ymax - ymin, 0.002)
     ax.set_xscale('log')
-    ax.set_ylim(ymin - span * 0.25, ymax + span * 0.55)
+    ax.set_ylim(ymin - span * 0.22, ymax + span * 0.25)
     ax.set_xlabel('Ridge alpha (log scale)')
     ax.set_ylabel('Validation RMSE (lower is better)')
-    ax.set_title(f'SVD + Ridge Sensitivity: n_components vs alpha ({label})\nStars indicate optimal alpha per component count')
-    ax.legend(loc='upper left', fontsize=7.8, ncol=2, framealpha=0.92)
+    ax.set_title(f'SVD + Poly(deg=2) + Ridge Sensitivity: n_components vs alpha ({label})\nStars indicate optimal alpha per component count')
+    ax.legend(loc='upper left', fontsize=8.0, ncol=2, framealpha=0.92)
     ax.grid(True, linestyle='--', alpha=0.6)
-
-    # Inset zoom box showing all k curves across alpha = 1,000 to 20,000
-    axins = ax.inset_axes([0.45, 0.41, 0.43, 0.52])
-    zoom_vals = []
-    for comp in comps:
-        pts = sorted([
-            (r['alpha'], r['val_rmse'])
-            for r in grid_records
-            if r['n_components'] == comp and 100.0 <= r['alpha'] <= 20000.0
-        ])
-        alphas = [p[0] for p in pts]
-        rmses = [p[1] for p in pts]
-        zoom_vals.extend([
-            r['val_rmse'] for r in grid_records
-            if r['n_components'] == comp and 1000.0 <= r['alpha'] <= 20000.0
-        ])
-
-        full_pts = sorted([(r['alpha'], r['val_rmse']) for r in grid_records if r['n_components'] == comp])
-        best_alpha = full_pts[int(np.argmin([p[1] for p in full_pts]))][0]
-        axins.plot(alphas, rmses, marker='o', markersize=3.8, linewidth=1.5, color=color_map[comp])
-        if best_alpha in alphas:
-            bi = alphas.index(best_alpha)
-            axins.plot(
-                alphas[bi], rmses[bi], marker='*', linestyle='None',
-                markersize=9.5, color=color_map[comp], markeredgecolor='black',
-                markeredgewidth=0.65, zorder=5
-            )
-
-    axins.set_xscale('log')
-    axins.set_xlim(500, 26000)
-    zmin, zmax = min(zoom_vals), max(zoom_vals)
-    zpad = (zmax - zmin) * 0.12
-    axins.set_ylim(zmin - zpad, zmax + zpad)
-    axins.set_xticks([1000, 5000, 20000])
-    axins.set_xticklabels(['1,000', '5,000', '20,000'], fontsize=7.5)
-    axins.set_title('Zoom: All k (alpha = 1,000 to 20,000)', fontsize=8.5, pad=3)
-    axins.tick_params(axis='y', labelsize=7.5)
-    axins.grid(True, linestyle=':', alpha=0.7)
 
     ax.annotate(
         f"Best: k={best_overall['n_components']}, alpha={best_overall['alpha']:g}\nRMSE={best_overall['val_rmse']:.4f}",
         xy=(best_overall['alpha'], best_overall['val_rmse']),
-        xytext=(-55, -24),
+        xytext=(12, -24),
         textcoords='offset points',
         fontsize=8.2,
         fontweight='bold',
@@ -271,12 +234,14 @@ def save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, labe
     sizes, train_curve, val_curve = [], [], []
     for frac in (0.001, 0.005, 0.02, 0.1, 0.4, 1.0):
         X_part, y_part, _ = sample_frac(X_train, y_train, None, frac)
-        model = build_model(svd_cfg, ridge_cfg)
+        model = build_model(svd_cfg, ridge_cfg, POLY_TUNED)
         model.fit(X_part, y_part)
         X_eval, y_eval, _ = sample_frac(X_part, y_part, None, TRAIN_EVAL_FRAC)
         sizes.append(len(y_part))
         train_curve.append(calc_rmse(y_eval, model.predict(X_eval)))
         val_curve.append(calc_rmse(y_val_tune, model.predict(X_val_tune)))
+        del model
+        gc.collect()
 
     fig, ax = plt.subplots(figsize=(7.8, 4.8))
     ax.plot(sizes, train_curve, label='Train RMSE', marker='o', linewidth=1.8, color='#4C72B0')
@@ -300,7 +265,7 @@ def tune_svd():
         if "SCALED" not in label.upper():
             continue
 
-        print(f"\n=== TUNING {label} (2D GRID + SEQUENTIAL REFINEMENT | RMSE-ONLY) ===")
+        print(f"\n=== TUNING {label} (2D GRID + SEQUENTIAL REFINEMENT | POLY DEG=2 | RMSE-ONLY) ===")
 
         df = loader()
         splits, meta = get_splits(df)
@@ -325,20 +290,22 @@ def tune_svd():
         best_val = float('inf')
 
         for comp, alpha in itertools.product(valid_comps, STAGE1_ALPHAS):
-            cfg = {'svd__n_components': comp, 'ridge__alpha': alpha}
+            cfg = {'svd__n_components': comp, 'ridge__alpha': alpha, 'ridge__solver': 'lsqr'}
             svd_cfg, ridge_cfg = split_cfg(cfg)
             try:
                 start = time.time()
-                model = build_model(svd_cfg, ridge_cfg)
+                model = build_model(svd_cfg, ridge_cfg, POLY_TUNED)
                 model.fit(X_train, y_train)
                 fit_time = time.time() - start
                 train_rmse = calc_rmse(y_tr_eval, model.predict(X_tr_eval))
                 val_rmse = calc_rmse(y_val_tune, model.predict(X_val_tune))
+                del model
+                gc.collect()
             except Exception as e:
                 print(f"  [k={comp:2d} | alpha={alpha:<8g}] SKIPPED: {e}")
                 continue
 
-            used = {'svd': {**SVD_BASELINE, **svd_cfg}, 'ridge': {**RIDGE_BASELINE, **ridge_cfg}}
+            used = {'svd': {**SVD_BASELINE, **svd_cfg}, 'poly': POLY_TUNED, 'ridge': {**RIDGE_BASELINE, **ridge_cfg}}
             log_tune_history(HISTORY_CSV, 'Stage1', label, train_rmse, val_rmse, fit_time, used)
 
             grid_records.append({
@@ -372,16 +339,18 @@ def tune_svd():
                 svd_cfg, ridge_cfg = split_cfg(cfg)
                 try:
                     start = time.time()
-                    model = build_model(svd_cfg, ridge_cfg)
+                    model = build_model(svd_cfg, ridge_cfg, POLY_TUNED)
                     model.fit(X_train, y_train)
                     fit_time = time.time() - start
                     train_rmse = calc_rmse(y_tr_eval, model.predict(X_tr_eval))
                     val_rmse = calc_rmse(y_val_tune, model.predict(X_val_tune))
+                    del model
+                    gc.collect()
                 except Exception as e:
                     print(f"  [{param_name:<20} | val={str(val):<6}] SKIPPED: {e}")
                     continue
 
-                used = {'svd': {**SVD_BASELINE, **svd_cfg}, 'ridge': {**RIDGE_BASELINE, **ridge_cfg}}
+                used = {'svd': {**SVD_BASELINE, **svd_cfg}, 'poly': POLY_TUNED, 'ridge': {**RIDGE_BASELINE, **ridge_cfg}}
                 log_tune_history(HISTORY_CSV, f'Stage2:{param_name}', label, train_rmse, val_rmse, fit_time, used)
 
                 raw_vals.append(val)
@@ -407,7 +376,7 @@ def tune_svd():
                 print_leaderboard(f"STAGE 2 LEADERBOARD: {param_name} (VALIDATION ONLY)", stage_records, sort_by='val_rmse')
 
         save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, label)
-        print(f"\nBest SVD config (locked): {best_cfg}")
+        print(f"\nBest SVD config (locked): {best_cfg} | poly={POLY_TUNED}")
         print(f"Saved SVD tuning history to '{HISTORY_CSV}'")
         del splits, meta, X_train, y_train, X_val, y_val
         gc.collect()

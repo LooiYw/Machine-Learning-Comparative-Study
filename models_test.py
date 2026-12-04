@@ -9,10 +9,11 @@ ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
+import argparse
 import utils
 from utils import get_splits, evaluate, save_results
 from models.svm import build_model as build_svm, DATASETS as SVM_DATASETS, BASELINE_PARAMS as SVM_BASELINE
-from models.svd import build_model as build_svd, DATASETS as SVD_DATASETS, SVD_BASELINE, RIDGE_BASELINE
+from models.svd import build_model as build_svd, DATASETS as SVD_DATASETS, SVD_BASELINE, RIDGE_BASELINE, POLY_DEFAULTS
 from models.knn import build_model as build_knn, DATASETS as KNN_DATASETS
 from tuning.knn.tune_knn import GpuKnnPredictor
 
@@ -29,8 +30,9 @@ LOCKED_PARAMS = {
         'max_iter': 10,
     },
     'SVD': {
-        'svd': {**SVD_BASELINE, 'n_components': 55, 'n_iter': 1, 'n_oversamples': 10},
-        'ridge': {**RIDGE_BASELINE, 'alpha': 1000.0, 'fit_intercept': True},
+        'svd': {**SVD_BASELINE, 'n_components': 55, 'n_iter': 2, 'n_oversamples': 5},
+        'poly': {**POLY_DEFAULTS, 'include_bias': False},
+        'ridge': {**RIDGE_BASELINE, 'alpha': 20000.0, 'fit_intercept': True, 'solver': 'lsqr'},
     },
     'KNN': {
         'n_neighbors': 50,
@@ -76,7 +78,7 @@ def evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=Fals
         gc.collect()
 
         X_train, y_train = splits['train']
-        model = builder(params['svd'], params['ridge']) if algo_name == 'SVD' else builder(params)
+        model = builder(params['svd'], params['ridge'], params.get('poly')) if algo_name == 'SVD' else builder(params)
 
         tracemalloc.start()
         try:
@@ -112,7 +114,7 @@ def evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=Fals
 
 
 # Run full 18-row evaluation for all locked models (SVM, SVD, KNN) and save to tuned_model_evaluation_results.csv
-def run_all_tests():
+def run_all_tests(selected_models=('SVM', 'SVD', 'KNN')):
     all_rows = []
     jobs = [
         ('SVM', SVM_DATASETS, build_svm, False),
@@ -121,6 +123,8 @@ def run_all_tests():
     ]
 
     for algo_name, datasets, builder, use_gpu_knn in jobs:
+        if algo_name not in selected_models:
+            continue
         params = LOCKED_PARAMS[algo_name]
         print(f"\n[Locked {algo_name} Params]\n  {params}")
         rows = evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=use_gpu_knn)
@@ -129,11 +133,20 @@ def run_all_tests():
     clean_tuned_csv(TUNED_RESULTS_PATH)
 
     df_out = pd.DataFrame(all_rows)
-    print("\n--- FINAL TUNED MODEL EVALUATION SUMMARY (ALL 18 ROWS) ---")
+    print(f"\n--- FINAL TUNED MODEL EVALUATION SUMMARY ({', '.join(selected_models)}) ---")
     with pd.option_context('display.max_columns', None, 'display.width', 1000, 'display.float_format', '{:.4f}'.format):
         print(df_out.to_string(index=False))
-    print(f"\nSaved all 18 rows to '{TUNED_RESULTS_PATH}'")
+    print(f"\nUpdated '{TUNED_RESULTS_PATH}'")
 
 
 if __name__ == "__main__":
-    run_all_tests()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        '--models',
+        nargs='+',
+        default=['SVM', 'SVD', 'KNN'],
+        choices=['SVM', 'SVD', 'KNN'],
+        help='Models to evaluate (default: all)',
+    )
+    args = parser.parse_args()
+    run_all_tests(selected_models=args.models)

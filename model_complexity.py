@@ -47,14 +47,20 @@ TUNED_SVM_CFG = {
 TUNED_SVD_CFG = {
     **svd_mod.SVD_BASELINE,
     'n_components': 55,
-    'n_iter': 1,
-    'n_oversamples': 10,
+    'n_iter': 2,
+    'n_oversamples': 5,
+}
+
+TUNED_POLY_CFG = {
+    **svd_mod.POLY_DEFAULTS,
+    'include_bias': False,
 }
 
 TUNED_RIDGE_CFG = {
     **svd_mod.RIDGE_BASELINE,
-    'alpha': 1000.0,
+    'alpha': 20000.0,
     'fit_intercept': True,
+    'solver': 'lsqr',
 }
 
 
@@ -187,7 +193,7 @@ def draw_complexity_ax(ax, data, x_label, zoom_slice=None, zoom_title=None):
         ax.set_ylim(y_min - y_span * 0.08, y_max + y_span * (0.52 if is_svd else 0.16))
         ax.legend(loc='upper left', fontsize=7.6, framealpha=0.92)
 
-        zoom_rect = [0.54, 0.58, 0.43, 0.36] if is_svd else [0.09, 0.24, 0.52, 0.39]
+        zoom_rect = [0.46, 0.52, 0.50, 0.42] if is_svd else [0.09, 0.24, 0.52, 0.39]
         axins = ax.inset_axes(zoom_rect)
 
         xz = x[start_i:end_i]
@@ -277,7 +283,7 @@ def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'kn
     svd_xlabel = 'Number of SVD components (simple -> complex)'
     knn_xlabel = 'Number of neighbours k (simple -> complex)'
     knn_zoom = (0, 6)
-    knn_zoom_title = 'Zoom: k = 100 to 10 (RMSE)'
+    knn_zoom_title = 'Zoom: k = 150 to 15 (RMSE)'
 
     # 1. SVM
     if 'svm' in selected_models:
@@ -294,41 +300,42 @@ def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'kn
     else:
         svm_data = _load_model_cache(ds_key, 'svm')
 
-    # 2. SVD (capped at X_train.shape[1] - 1)
+    # 2. SVD (up to X_train.shape[1] - 1 = 55 with Poly degree=2)
     if 'svd' in selected_models:
         max_comp = X_train.shape[1] - 1
-        print(f"  [SVD] X_train features = {X_train.shape[1]}, max valid n_components = {max_comp}")
-        svd_comp_vals = sorted(set([c for c in [2, 5, 10, 20, 30, 40, 50, 55, 56, 57, 58, 59] if c <= max_comp] + [max_comp]))
+        print(f"  [SVD] X_train features = {X_train.shape[1]}, sweep max n_components = {max_comp}")
+        svd_comp_vals = [c for c in [2, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55] if c <= max_comp]
         svd_data = compute_complexity_sweep(
             model_title=f'SVD (TruncatedSVD + Ridge) - {ds_title}',
             param_values=svd_comp_vals,
             param_labels=[str(c) for c in svd_comp_vals],
             build_baseline_fn=lambda n: svd_mod.build_model({**svd_mod.SVD_BASELINE, 'n_components': n}, svd_mod.RIDGE_BASELINE),
-            build_tuned_fn=lambda n: svd_mod.build_model({**TUNED_SVD_CFG, 'n_components': n}, TUNED_RIDGE_CFG),
+            build_tuned_fn=lambda n: svd_mod.build_model({**TUNED_SVD_CFG, 'n_components': n}, TUNED_RIDGE_CFG, TUNED_POLY_CFG),
             X_tr=X_train, y_tr=y_train, X_val=X_val, y_val=y_val,
         )
         _save_model_cache(ds_key, 'svd', svd_data)
     else:
         svd_data = _load_model_cache(ds_key, 'svd')
 
-    if svd_data is not None:
+    if svd_data is not None and ds_key != 'scaled':
         n_svd = len(svd_data['labels'])
-        svd_zoom_start = svd_data['labels'].index('30') if '30' in svd_data['labels'] else min(3, max(0, n_svd - 1))
+        svd_zoom_start = svd_data['labels'].index('30') if '30' in svd_data['labels'] else max(0, n_svd - 6)
         svd_zoom = (svd_zoom_start, n_svd)
         svd_zoom_title = f"Zoom: k = {svd_data['labels'][svd_zoom_start]} to {svd_data['labels'][-1]} (RMSE)"
-        if 'svd' in selected_models:
-            save_single_complexity_plot(
-                svd_data, svd_xlabel, f'{ds_key}_svd_complexity_comparison.png',
-                zoom_slice=svd_zoom, zoom_title=svd_zoom_title,
-            )
     else:
         svd_zoom = svd_zoom_title = None
+
+    if svd_data is not None:
+        save_single_complexity_plot(
+            svd_data, svd_xlabel, f'{ds_key}_svd_complexity_comparison.png',
+            zoom_slice=svd_zoom, zoom_title=svd_zoom_title,
+        )
 
     # 3. KNN
     if 'knn' in selected_models:
         X_knn_tr, y_knn_tr = sample_rows(X_train, y_train, 100000)
         X_knn_val, y_knn_val = sample_rows(X_val, y_val, 25000)
-        knn_k_vals = [100, 75, 50, 30, 20, 10, 5, 3, 1]
+        knn_k_vals = [150, 100, 75, 50, 30, 15, 5, 3, 1]
         knn_data = compute_complexity_sweep(
             model_title=f'KNN (KNeighborsRegressor) - {ds_title}',
             param_values=knn_k_vals,
