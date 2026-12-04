@@ -13,15 +13,20 @@ Three modules, as in the paper:
           (each layer half the size of the previous one).
   C-NGE : concatenation of the R-NGE and M-NE outputs -> linear output layer.
 
-Requires: torch, numpy, pandas, pyarrow, scikit-learn, psutil
+Requires: torch (with CUDA), numpy, pandas, pyarrow, scikit-learn, psutil
 """
 import inspect
+import random
 
+import numpy as np
 import torch
 import torch.nn as nn
 
 from preprocessing import load_ratings_scaled, load_ratings_preprocessed
-from models.ncf import run_datasets, split_user_item_features
+from models.ncf import run_datasets, set_seed, split_user_item_features
+
+# ---- Execution Setup (GPU + Seed 42) -----------------------------------------
+SEED = 42
 
 # ---- Best Hyperparameters from Nahta et al. (2025) ---------------------------
 EMBED_DIM = 256               # Best RMSE achieved at K = 256 (Fig. 4)
@@ -30,13 +35,49 @@ MLP_LAYERS = (64, 32, 16)     # 3-layer halving ReLU MLP (Section 5.7; 32->16->8
 DROPOUT = 0.2                 # Lowest validation RMSE on MovieLens 1M at 20% (Fig. 5)
 LEARNING_RATE = 0.001         # Evaluated {0.0001, 0.0005, 0.001}
 BATCH_SIZE = 512              # Evaluated {128, 256, 512} (1024 is not in the paper)
-WEIGHT_DECAY = 1e-5            # Not used in the paper (standard Adam without L2 penalty)
+WEIGHT_DECAY = 1e-5           # Not used in the paper (standard Adam without L2 penalty)
 
 # Labels are split on the first '_' by save_results: Algorithm 'C-NGE', Dataset 'preprocessed'/'scaled'
 DATASETS = [
     ('C-NGE_PREPROCESSED', load_ratings_preprocessed),
     ('C-NGE_SCALED', load_ratings_scaled),
 ]
+
+
+def setup_gpu_and_seed(seed: int = SEED, require_gpu: bool = True) -> torch.device:
+    """Configures CUDA GPU execution and locks all RNGs to `seed`."""
+    if not torch.cuda.is_available():
+        msg = (
+            "CUDA GPU is NOT available to PyTorch.\n"
+            f"  PyTorch version : {torch.__version__}\n"
+            f"  CUDA built with : {torch.version.cuda}\n"
+            "Install the CUDA-enabled PyTorch build:\n"
+            "  pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128"
+        )
+        if require_gpu:
+            raise RuntimeError(msg)
+        print(f"[WARNING] {msg}\nFalling back to CPU.", flush=True)
+        device = torch.device("cpu")
+    else:
+        device = torch.device("cuda:0")
+        torch.cuda.set_device(device)
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = False
+        torch.backends.cudnn.deterministic = True
+        gpu_name = torch.cuda.get_device_name(device)
+        vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+        print(f"Using GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) | CUDA {torch.version.cuda}", flush=True)
+
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+    set_seed(seed)
+    print(f"Configured deterministic seed: {seed}", flush=True)
+    return device
 
 
 class CNGE(nn.Module):
@@ -95,6 +136,8 @@ class CNGE(nn.Module):
 
 
 def main():
+    device = setup_gpu_and_seed(seed=SEED, require_gpu=True)
+
     def make_builder(info):
         user_idx, item_idx = split_user_item_features(info['feature_cols'])
         return lambda: CNGE(
@@ -104,7 +147,7 @@ def main():
             mlp_layers=MLP_LAYERS,
             dropout=DROPOUT,
             global_mean=info['global_mean']
-        )
+        ).to(device)
 
     hparams = {
         'embed_dim': EMBED_DIM,
@@ -114,6 +157,7 @@ def main():
         'lr': LEARNING_RATE,
         'batch_size': BATCH_SIZE,
         'weight_decay': WEIGHT_DECAY,
+        'seed': SEED,
     }
 
     sig = inspect.signature(run_datasets)
@@ -124,6 +168,12 @@ def main():
         extra_kwargs['lr'] = LEARNING_RATE
     if 'weight_decay' in sig.parameters:
         extra_kwargs['weight_decay'] = WEIGHT_DECAY
+    if 'device' in sig.parameters:
+        extra_kwargs['device'] = device
+    if 'seed' in sig.parameters:
+        extra_kwargs['seed'] = SEED
+    if 'seeds' in sig.parameters:
+        extra_kwargs['seeds'] = (SEED,)
 
     run_datasets(
         DATASETS,
