@@ -948,9 +948,407 @@ def generate_rmse_vs_params_plot(
     plt.savefig(out_path, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved RMSE vs. n_params plot to: '{out_path}'", flush=True)
+    
+import json
+
+@torch.inference_mode()
+def _predict_cnge_clamped(
+    model: nn.Module,
+    split_dict: dict,
+    eval_batch_size: int = 8192,
+    rating_min: float = 1.0,
+    rating_max: float = 5.0,
+) -> np.ndarray:
+    """Generates clamped rating predictions on GPU and returns a 1D NumPy array."""
+    model.eval()
+    n_samples = len(split_dict["rating"])
+    preds = []
+
+    for start in range(0, n_samples, eval_batch_size):
+        end = start + eval_batch_size
+        out = model(
+            split_dict["user"][start:end],
+            split_dict["movie"][start:end],
+            split_dict["features"][start:end],
+        )
+        preds.append(out.clamp(rating_min, rating_max))
+
+    return torch.cat(preds, dim=0).cpu().numpy()
+
+
+def _compute_cnge_split_metrics(
+    split_dict: dict,
+    y_pred: np.ndarray,
+    top_k: int = 20,
+    relevance_threshold: float = 4.0,
+    rating_min: float = 1.0,
+    rating_max: float = 5.0,
+) -> dict:
+    """Computes RMSE, MAE, R2, Classification Accuracy, Precision@20, Recall@20, and F1@20."""
+    y_true = split_dict["rating"].cpu().numpy()
+    users = split_dict["user"].cpu().numpy()
+
+    diff = y_pred - y_true
+    rmse = float(np.sqrt(np.mean(diff ** 2)))
+    mae = float(np.mean(np.abs(diff)))
+
+    ss_res = float(np.sum(diff ** 2))
+    ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
+    r2 = 1.0 - (ss_res / ss_tot) if ss_tot > 0 else 0.0
+
+    pred_cls = np.clip(np.rint(y_pred), rating_min, rating_max)
+    true_cls = np.rint(y_true)
+    cls_acc = float(np.mean(pred_cls == true_cls))
+
+    # Macro-averaged Precision@K, Recall@K, and F1@K across users with >= 1 relevant item
+    order = np.argsort(users, kind="mergesort")
+    users_s = users[order]
+    true_s = y_true[order]
+    pred_s = y_pred[order]
+    _, start_idx, counts = np.unique(users_s, return_index=True, return_counts=True)
+
+    precisions, recalls, f1s = [], [], []
+    for start, count in zip(start_idx, counts):
+        u_true = true_s[start : start + count]
+        u_pred = pred_s[start : start + count]
+
+        relevant_mask = u_true >= relevance_threshold
+        n_rel = int(relevant_mask.sum())
+        if n_rel == 0:
+            continue
+
+        top_idx = np.argsort(-u_pred, kind="mergesort")[:top_k]
+        hits = int(relevant_mask[top_idx].sum())
+
+        p_at_k = hits / min(top_k, count)
+        r_at_k = hits / n_rel
+        f1_at_k = (2.0 * p_at_k * r_at_k / (p_at_k + r_at_k)) if (p_at_k + r_at_k) > 0 else 0.0
+
+        precisions.append(p_at_k)
+        recalls.append(r_at_k)
+        f1s.append(f1_at_k)
+
+    p20 = float(np.mean(precisions)) if precisions else 0.0
+    r20 = float(np.mean(recalls)) if recalls else 0.0
+    f1_20 = float(np.mean(f1s)) if f1s else 0.0
+
+    return {
+        "RMSE": round(rmse, 4),
+        "MAE": round(mae, 4),
+        "R2": round(r2, 4),
+        "Classification Accuracy": round(cls_acc, 4),
+        "Precision@20": round(p20, 4),
+        "Recall@20": round(r20, 4),
+        "F1@20": round(f1_20, 4),
+    }
+
+import csv
+import json
+
+
+@torch.inference_mode()
+def _evaluate_cnge_full_gpu(
+    model: nn.Module,
+    split_dict: dict,
+    eval_batch_size: int = 8192,
+    top_k: int = 20,
+    relevance_threshold: float = 4.0,
+    rating_min: float = 1.0,
+    rating_max: float = 5.0,
+) -> dict:
+    """
+    Evaluates raw (unclamped) C-NGE predictions entirely on GPU in `float64`
+    for RMSE/MAE/R2 (matching `evaluate_split_gpu()` in `run_trial()`), plus
+    discrete Classification Accuracy and macro-averaged Precision@20, Recall@20,
+    and F1@20.
+    """
+    model.eval()
+    device = split_dict["rating"].device
+    y_true = split_dict["rating"]
+    users = split_dict["user"]
+    n_samples = len(y_true)
+
+    preds_chunks = []
+    sq_err_sum = torch.zeros((), device=device, dtype=torch.float64)
+    abs_err_sum = torch.zeros((), device=device, dtype=torch.float64)
+
+    for start in range(0, n_samples, eval_batch_size):
+        end = start + eval_batch_size
+        pred = model(
+            split_dict["user"][start:end],
+            split_dict["movie"][start:end],
+            split_dict["features"][start:end],
+        )
+        preds_chunks.append(pred)
+        diff = (pred - y_true[start:end]).to(torch.float64)
+        sq_err_sum += torch.sum(diff * diff)
+        abs_err_sum += torch.sum(torch.abs(diff))
+
+    y_pred = torch.cat(preds_chunks, dim=0)
+
+    # Exact float64 GPU RMSE, MAE, and R2 (identical to evaluate_split_gpu)
+    rmse = float(torch.sqrt(sq_err_sum / n_samples).item())
+    mae = float((abs_err_sum / n_samples).item())
+
+    y_true_f64 = y_true.to(torch.float64)
+    ss_tot = torch.sum((y_true_f64 - torch.mean(y_true_f64)) ** 2)
+    r2 = float((1.0 - (sq_err_sum / ss_tot)).item()) if float(ss_tot.item()) > 0.0 else 0.0
+
+    # Discrete 1..5 star Classification Accuracy on GPU
+    pred_cls = torch.clamp(torch.round(y_pred), rating_min, rating_max)
+    true_cls = torch.round(y_true)
+    cls_acc = float((pred_cls == true_cls).to(torch.float64).mean().item())
+
+    # GPU-sorted user grouping for Top-K ranking metrics
+    order = torch.argsort(users, stable=True)
+    users_s = users[order]
+    true_s = y_true[order]
+    pred_s = y_pred[order]
+
+    _, counts = torch.unique_consecutive(users_s, return_counts=True)
+    counts_list = counts.tolist()
+
+    precisions, recalls, f1s = [], [], []
+    offset = 0
+    for count in counts_list:
+        u_true = true_s[offset : offset + count]
+        u_pred = pred_s[offset : offset + count]
+        offset += count
+
+        relevant_mask = u_true >= relevance_threshold
+        n_rel = int(relevant_mask.sum().item())
+        if n_rel == 0:
+            continue
+
+        k_eff = min(top_k, count)
+        top_idx = torch.topk(u_pred, k=k_eff, largest=True, sorted=False).indices
+        hits = int(relevant_mask[top_idx].sum().item())
+
+        p_at_k = hits / k_eff
+        r_at_k = hits / n_rel
+        f1_at_k = (2.0 * p_at_k * r_at_k / (p_at_k + r_at_k)) if (p_at_k + r_at_k) > 0.0 else 0.0
+
+        precisions.append(p_at_k)
+        recalls.append(r_at_k)
+        f1s.append(f1_at_k)
+
+    p20 = float(np.mean(precisions)) if precisions else 0.0
+    r20 = float(np.mean(recalls)) if recalls else 0.0
+    f1_20 = float(np.mean(f1s)) if f1s else 0.0
+
+    return {
+        "RMSE": round(rmse, 4),
+        "MAE": round(mae, 4),
+        "R2": round(r2, 4),
+        "Classification Accuracy": round(cls_acc, 4),
+        "Precision@20": round(p20, 4),
+        "Recall@20": round(r20, 4),
+        "F1@20": round(f1_20, 4),
+    }
+
+
+def run_tuned_evaluation(
+    out_csv_path: str = os.path.join(SCRIPT_DIR, "results", "tuned_model_evaluation_results.csv"),
+):
+    """
+    Standalone runner: trains the `Tuned (Preprocessed)` configuration on BOTH
+    `preprocessed` and `scaled` datasets (SEED=42, FIXED_EPOCHS=20), restores best
+    validation weights, evaluates raw (unclamped) predictions across `train`, `val`,
+    and `test` on GPU (6 rows total), and APPENDS them to
+    `results/tuned_model_evaluation_results.csv`.
+    """
+    device = get_gpu_device(require_gpu=True)
+    os.makedirs(os.path.dirname(os.path.abspath(out_csv_path)), exist_ok=True)
+
+    cfg = CONFIGS["Tuned (Preprocessed)"]
+    struct_label = format_structure(cfg["mlp_layers"])
+
+    datasets_to_run = [
+        ("C-NGE_PREPROCESSED", "preprocessed", load_ratings_preprocessed),
+        ("C-NGE_SCALED", "scaled", load_ratings_scaled),
+    ]
+
+    fieldnames = [
+        "Algorithm",
+        "Dataset",
+        "Split",
+        "RMSE",
+        "MAE",
+        "R2",
+        "Classification Accuracy",
+        "Precision@20",
+        "Recall@20",
+        "F1@20",
+        "Training Time (s)",
+        "Training Memory (MB)",
+        "Predict Time (s)",
+        "Predict Memory (MB)",
+        "Parameters",
+    ]
+
+    all_new_rows = []
+
+    for dataset_label, ds_short, loader in datasets_to_run:
+        print(
+            f"\n{'=' * 72}\n"
+            f"=== INDIVIDUAL RUN: Tuned (Preprocessed) config on {dataset_label} ({ds_short}) | SEED={RUN_SEED} ===\n"
+            f"{'=' * 72}",
+            flush=True,
+        )
+
+        df = loader()
+        splits, meta, info = prepare_data(df, device)
+        user_idx, item_idx = split_user_item_features(info["feature_cols"])
+
+        for split_name in ("train", "val", "test"):
+            for k, v in splits[split_name].items():
+                if torch.is_tensor(v) and v.device != device:
+                    splits[split_name][k] = v.to(device, non_blocking=True)
+
+        del df, meta
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        set_seed(RUN_SEED)
+        train, val = splits["train"], splits["val"]
+        n_train = len(train["rating"])
+
+        best = {"val_rmse": float("inf"), "train_rmse": float("inf"), "epoch": 0}
+        best_weights = None
+        epochs_run = 0
+
+        with track_resources(device) as train_res:
+            model = CNGE(
+                info["n_users"],
+                info["n_movies"],
+                user_idx,
+                item_idx,
+                embed_dim=cfg["embed_dim"],
+                meta_dim=cfg["meta_dim"],
+                mlp_layers=cfg["mlp_layers"],
+                activation=cfg["activation"],
+                dropout=cfg["dropout"],
+                global_mean=info["global_mean"],
+            ).to(device)
+
+            n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            optimizer = build_optimizer(
+                cfg["optimizer"], model.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"]
+            )
+            loss_fn = nn.MSELoss()
+
+            for epoch in range(1, FIXED_EPOCHS + 1):
+                model.train()
+                perm = torch.randperm(n_train, device=device)
+                running_loss = torch.zeros((), device=device, dtype=torch.float64)
+
+                for start in range(0, n_train, cfg["batch_size"]):
+                    idx = perm[start : start + cfg["batch_size"]]
+                    pred = model(train["user"][idx], train["movie"][idx], train["features"][idx])
+                    loss = loss_fn(pred, train["rating"][idx])
+
+                    optimizer.zero_grad(set_to_none=True)
+                    loss.backward()
+                    optimizer.step()
+                    running_loss += loss.detach().to(torch.float64) * len(idx)
+
+                epochs_run = epoch
+                train_rmse = float(torch.sqrt(running_loss / n_train).item())
+                val_rmse = evaluate_val_rmse_gpu(model, val)
+
+                print(
+                    f"  [{ds_short} | seed={RUN_SEED}] "
+                    f"Epoch {epoch:02d}/{FIXED_EPOCHS:02d} | "
+                    f"train RMSE {train_rmse:.4f} | val RMSE {val_rmse:.4f}",
+                    flush=True,
+                )
+
+                if np.isnan(val_rmse) or np.isinf(val_rmse):
+                    print(f"  [Diverged] {ds_short} at epoch {epoch}", flush=True)
+                    break
+
+                if val_rmse < best["val_rmse"] - 1e-4:
+                    best.update(val_rmse=val_rmse, train_rmse=train_rmse, epoch=epoch)
+                    best_weights = copy.deepcopy(model.state_dict())
+
+        if best_weights is not None:
+            model.load_state_dict(best_weights)
+
+        params_json = json.dumps({
+            "embed_dim": cfg["embed_dim"],
+            "meta_dim": cfg["meta_dim"],
+            "mlp_layers": list(cfg["mlp_layers"]),
+            "structure": struct_label,
+            "dropout": cfg["dropout"],
+            "lr": cfg["lr"],
+            "weight_decay": cfg["weight_decay"],
+            "batch_size": cfg["batch_size"],
+            "optimizer": cfg["optimizer"],
+            "activation": cfg["activation"],
+            "seed": RUN_SEED,
+            "best_epoch": best["epoch"],
+            "epochs_run": epochs_run,
+            "n_parameters": n_params,
+            "use_side_features": True,
+        })
+
+        for split_name in ("train", "val", "test"):
+            split_dict = splits[split_name]
+            with track_resources(device) as pred_res:
+                metrics = _evaluate_cnge_full_gpu(model, split_dict)
+
+            row = {
+                "Algorithm": "C-NGE",
+                "Dataset": ds_short,
+                "Split": split_name,
+                "RMSE": metrics["RMSE"],
+                "MAE": metrics["MAE"],
+                "R2": metrics["R2"],
+                "Classification Accuracy": metrics["Classification Accuracy"],
+                "Precision@20": metrics["Precision@20"],
+                "Recall@20": metrics["Recall@20"],
+                "F1@20": metrics["F1@20"],
+                "Training Time (s)": round(float(train_res["time_s"]), 2),
+                "Training Memory (MB)": round(float(train_res["mem_mb"]), 2),
+                "Predict Time (s)": round(float(pred_res["time_s"]), 4),
+                "Predict Memory (MB)": round(float(pred_res["mem_mb"]), 2),
+                "Parameters": params_json,
+            }
+            all_new_rows.append(row)
+
+            print(
+                f"  [{ds_short} | {split_name:<5}] "
+                f"RMSE={row['RMSE']:.4f} | MAE={row['MAE']:.4f} | R2={row['R2']:.4f} | "
+                f"Acc={row['Classification Accuracy']:.4f} | "
+                f"P@20={row['Precision@20']:.4f} | R@20={row['Recall@20']:.4f} | F1@20={row['F1@20']:.4f} | "
+                f"PredTime={row['Predict Time (s)']}s | PredMem={row['Predict Memory (MB)']}MB",
+                flush=True,
+            )
+
+        del model, optimizer, best_weights, splits
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    file_exists = os.path.exists(out_csv_path) and os.path.getsize(out_csv_path) > 0
+    with open(out_csv_path, mode="a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        if not file_exists:
+            writer.writeheader()
+        writer.writerows(all_new_rows)
+
+    print(
+        f"\nAppended {len(all_new_rows)} rows (preprocessed & scaled x train/val/test) to: '{out_csv_path}'",
+        flush=True,
+    )
+    return all_new_rows
+
+
 
 if __name__ == "__main__":
     # main()
     # Or run standalone after training without re-running main():
-    generate_plots()
-    generate_rmse_vs_params_plot()
+    # generate_plots()
+    # generate_rmse_vs_params_plot()
+    run_tuned_evaluation()
