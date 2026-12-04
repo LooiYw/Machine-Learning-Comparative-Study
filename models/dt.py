@@ -6,12 +6,14 @@ from sklearn.tree import DecisionTreeRegressor
 from utils import evaluate, get_splits, save_results
 from preprocessing import load_ratings_preprocessed, load_ratings_scaled
 
-# Baseline parameters (Ref: IJRTI, 2026; Bendiaf et al., 2026, Emerald AJIM)
+# Baseline parameters (Pre-tuning initialization configuration; Zhu et al., 2026, Table 2)
 BASELINE_PARAMS = {
     'criterion': 'squared_error',
-    'max_depth': 15,
-    'min_samples_split': 2,
+    'max_depth': 5,
+    'min_samples_split': 20,
     'min_samples_leaf': 1,
+    'max_features': None,
+    'ccp_alpha': 0.0,
     'random_state': 42,
 }
 

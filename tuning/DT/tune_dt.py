@@ -18,11 +18,11 @@ PLOTS_DIR = os.path.join(BASE_DIR, 'plot')
 HISTORY_FILE = os.path.join(BASE_DIR, 'dt_tune_history.csv')
 os.makedirs(PLOTS_DIR, exist_ok=True)
 
-# Baseline parameters (Official scikit-learn defaults; Breiman et al., 1984; Pedregosa et al., 2011)
+# Baseline parameters (Synchronized with baseline DT; Zhu et al., 2026, Table 2)
 BASELINE_PARAMS = {
     'criterion': 'squared_error',
-    'max_depth': None,
-    'min_samples_split': 2,
+    'max_depth': 5,
+    'min_samples_split': 20,
     'min_samples_leaf': 1,
     'max_features': None,
     'ccp_alpha': 0.0,

@@ -18,7 +18,7 @@ PLOTS_DIR = os.path.join(BASE_DIR, 'plot')
 HISTORY_FILE = os.path.join(BASE_DIR, 'xgb_tune_history.csv')
 os.makedirs(PLOTS_DIR, exist_ok=True)
 
-# Baseline parameters (Official XGBoost defaults; Chen & Guestrin, 2016)
+# Baseline parameters (Ref: IJRTI, 2026 - max_depth=6; Bendiaf et al., 2026, Emerald AJIM)
 BASELINE_PARAMS = {
     'n_estimators': 100,
     'learning_rate': 0.3,
