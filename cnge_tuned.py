@@ -77,8 +77,8 @@ def get_gpu_device(require_gpu: bool = True) -> torch.device:
 # =====================================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-HISTORY_CSV = os.path.join(SCRIPT_DIR, "cnge_baseline_vs_tuned_seed42_history.csv")
-SUMMARY_CSV = os.path.join(SCRIPT_DIR, "cnge_baseline_vs_tuned_seed42_summary.csv")
+HISTORY_CSV = os.path.join(SCRIPT_DIR, "tuning/c-nge/cnge_baseline_vs_tuned_seed42_history.csv")
+SUMMARY_CSV = os.path.join(SCRIPT_DIR, "tuning/c-nge/cnge_baseline_vs_tuned_seed42_summary.csv")
 
 RUN_SEED = 42
 FIXED_EPOCHS = 20  # Run all models for 20 epochs (ignore early stopping / patience)

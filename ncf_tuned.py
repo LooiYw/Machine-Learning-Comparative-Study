@@ -43,7 +43,7 @@ DATASET_DISPLAY_NAMES = {
     'NCF_SCALED': 'Scaled',
 }
 
-RESULTS_DIR = Path("results")
+RESULTS_DIR = Path(__file__).resolve().parent / "tuning" / "ncf"
 EVAL_CSV_PATH = RESULTS_DIR / "model_evaluation_results.csv"
 HISTORY_CSV_PATH = RESULTS_DIR / "ncf_baseline_vs_tuned_history.csv"
 
