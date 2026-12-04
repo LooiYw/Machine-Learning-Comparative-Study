@@ -1,6 +1,6 @@
 """
 Hyperparameter Tuning for Collaborative Neural Generative Embedding (C-NGE)
-Stage 1: Embedding Dimensions (embed_dim x meta_dim Grid Search, 5-Seed Average).
+Stage 1: Embedding Dimensions (embed_dim x meta_dim Grid Search, 5-Seed Average — GPU Optimized).
 
 Fixes Optimizer = Adam and Learning Rate = 0.003 (winner from Stage 0),
 and tunes R-NGE latent embedding dimension (`embed_dim`) and M-NE metadata
@@ -8,46 +8,70 @@ embedding dimension (`meta_dim`) on MovieLens 1M (SCALED) across 5 seeds using
 ONLY train and validation splits (no test split leakage).
 
 Outputs (saved in the same directory as this .py file):
-- cnge_embed_tune_history.csv       : Full per-seed & epoch-level tuning history (train/val only).
-- cnge_embed_seed_summary.csv       : 5-seed aggregated mean & std summary per (embed_dim, meta_dim).
-- cngescaled_embed_heatmap.png      : 2D Heatmap of 5-Seed Mean Best Val RMSE (embed_dim x meta_dim).
-- cngescaled_embed_sensitivity.png  : 5-Seed Mean Best Val RMSE (+/- 1 SD) vs. embed_dim.
-- cngescaled_embed_top_summary.png  : Top configurations 5-seed Train vs. Val RMSE (with lowest-RMSE pointer line) & time.
+- cnge_embed_tune_history.csv         : Full per-seed & epoch-level tuning history (train/val only).
+- cnge_embed_seed_summary.csv         : 5-seed aggregated mean & std summary per (embed_dim, meta_dim).
+- cngescaled_embed_heatmap.png        : 2D Heatmap of 5-Seed Mean Best Val RMSE (embed_dim x meta_dim).
+- cngescaled_embed_sensitivity.png    : 5-Seed Mean Best Val RMSE (+/- 1 SD) vs. embed_dim.
+- cngescaled_embed_top_summary.png    : Top configurations 5-seed Train vs. Val RMSE (with lowest-RMSE pointer line) & time.
 - cngescaled_embed_seed_stability.png : Seed-to-Seed Stability strip/diamond plot across configurations.
 
-Requires: torch, numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
+Requires: torch (with CUDA), numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
 """
 import gc
-import math
 import os
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from models.ncf import (
-    BATCH_SIZE,
-    DROPOUT,
-    EMBED_DIM,
     MAX_EPOCHS,
-    NCFPredictor,
     PATIENCE,
-    RATING_MAX,
-    RATING_MIN,
     SEED,
-    WEIGHT_DECAY,
     prepare_data,
     set_seed,
     split_user_item_features,
 )
-from preprocessing import load_ratings_scaled
+from preprocessing import load_ratings_preprocessed
 from utils import track_resources
 
 # =====================================================================
-# Tuning Configuration
+# GPU Setup & Verification
+# =====================================================================
+
+def get_gpu_device(require_gpu: bool = True) -> torch.device:
+    """Selects CUDA GPU, configures performance flags, and prints device info."""
+    if not torch.cuda.is_available():
+        msg = (
+            "CUDA GPU is NOT available to PyTorch.\n"
+            f"  PyTorch version : {torch.__version__}\n"
+            f"  CUDA built with : {torch.version.cuda}\n"
+            "Install the CUDA-enabled PyTorch build:\n"
+            "  pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128"
+        )
+        if require_gpu:
+            raise RuntimeError(msg)
+        print(f"[WARNING] {msg}\nFalling back to CPU.", flush=True)
+        return torch.device("cpu")
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+    gpu_name = torch.cuda.get_device_name(device)
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    print(f"Using GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) | CUDA {torch.version.cuda}", flush=True)
+    return device
+
+
+# =====================================================================
+# Tuning Configuration (100% Consistent with Nahta et al., 2025)
 # =====================================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -55,25 +79,28 @@ HISTORY_CSV = os.path.join(SCRIPT_DIR, "cnge_embed_tune_history.csv")
 SUMMARY_CSV = os.path.join(SCRIPT_DIR, "cnge_embed_seed_summary.csv")
 PLOT_DIR = SCRIPT_DIR  # Save plots in the exact same directory as this .py file
 
-# Fixed winners from Optimizer + LR tuning
+# Fixed winners from Stage 0 (Optimizer + LR tuning)
 BEST_OPTIMIZER = "Adam"
 BEST_LR = 0.003
 
-# Fixed M-NE tower & dropout (to be tuned in subsequent stages)
+# Paper-consistent fixed hyperparameters
 MLP_LAYERS = (64, 32, 16)
+DROPOUT = 0.2
+BATCH_SIZE = 512
+WEIGHT_DECAY = 1e-5
 
 # 5 seeds for multi-seed stability averaging
 SEEDS = [SEED, SEED + 60, SEED + 160, SEED + 260, SEED + 360]
 
-# Embedding dimension search grid
-EMBED_DIMS = [8, 16, 32, 64, 128]
+# Embedding dimension search grid (includes paper's best K = 256)
+EMBED_DIMS = [8, 16, 32, 64, 128, 256]
 META_DIMS = [8, 16, 32, 64]
 
-BASELINE_EMBED_DIM = EMBED_DIM
-BASELINE_META_DIM = 32
+BASELINE_EMBED_DIM = 256
+BASELINE_META_DIM = 16
 
 TUNE_DATASETS = [
-    ("C-NGE_SCALED", load_ratings_scaled),
+    ("C-NGE_PREPROCESSED", load_ratings_preprocessed),
 ]
 
 
@@ -88,7 +115,7 @@ class CNGE(nn.Module):
         n_movies,
         user_idx,
         item_idx,
-        embed_dim=EMBED_DIM,
+        embed_dim=BASELINE_EMBED_DIM,
         meta_dim=BASELINE_META_DIM,
         mlp_layers=MLP_LAYERS,
         dropout=DROPOUT,
@@ -118,8 +145,7 @@ class CNGE(nn.Module):
 
         # ---- C-NGE: fuse R-NGE and M-NE ----------------------------------------
         self.head = nn.Linear(embed_dim + mlp_layers[-1], 1)
-        p = (global_mean - RATING_MIN) / (RATING_MAX - RATING_MIN)
-        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+        nn.init.constant_(self.head.bias, global_mean)
 
         for emb in (self.user_mu, self.user_sigma, self.movie_mu, self.movie_sigma):
             nn.init.normal_(emb.weight, std=0.01)
@@ -128,20 +154,35 @@ class CNGE(nn.Module):
         user_meta = features[:, self.user_idx]
         movie_meta = features[:, self.item_idx]
 
-        # R-NGE: z = mu + sigma * eps (reparameterization trick, eps from metadata)
-        eps_u = torch.tanh(self.user_noise(user_meta))
-        eps_i = torch.tanh(self.movie_noise(movie_meta))
-        z_u = self.user_mu(user) + F.softplus(self.user_sigma(user)) * eps_u
-        z_i = self.movie_mu(movie) + F.softplus(self.movie_sigma(movie)) * eps_i
+        # R-NGE: z = mu + sigma * eps
+        eps_u = self.user_noise(user_meta)
+        eps_i = self.movie_noise(movie_meta)
+        z_u = self.user_mu(user) + self.user_sigma(user) * eps_u
+        z_i = self.movie_mu(movie) + self.movie_sigma(movie) * eps_i
         phi_r = z_u * z_i
 
         # M-NE
         m_in = torch.cat([self.user_meta(user_meta), self.movie_meta(movie_meta)], dim=1)
         phi_m = self.mne(m_in)
 
-        # C-NGE: concatenate -> sigmoid output rescaled to 1-5
-        logit = self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
-        return RATING_MIN + (RATING_MAX - RATING_MIN) * torch.sigmoid(logit)
+        # C-NGE: concatenate -> linear output
+        return self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
+
+
+@torch.inference_mode()
+def evaluate_val_rmse_gpu(model: nn.Module, val: dict, eval_batch_size: int = 8192) -> float:
+    """Computes validation RMSE entirely on GPU without CPU/NumPy round-trips."""
+    model.eval()
+    n_val = len(val["rating"])
+    sq_err_sum = torch.zeros((), device=val["rating"].device, dtype=torch.float64)
+
+    for start in range(0, n_val, eval_batch_size):
+        end = start + eval_batch_size
+        pred = model(val["user"][start:end], val["movie"][start:end], val["features"][start:end])
+        diff = (pred - val["rating"][start:end]).to(torch.float64)
+        sq_err_sum += torch.sum(diff * diff)
+
+    return float(torch.sqrt(sq_err_sum / n_val).item())
 
 
 # =====================================================================
@@ -149,7 +190,7 @@ class CNGE(nn.Module):
 # =====================================================================
 
 def run_trial(dataset_label, embed_dim, meta_dim, seed, splits, info, user_idx, item_idx, device):
-    """Trains one (embed_dim, meta_dim, seed) configuration using only train and val splits."""
+    """Trains one (embed_dim, meta_dim, seed) configuration on GPU using only train and val splits."""
     set_seed(seed)
     train, val = splits["train"], splits["val"]
     n_train = len(train["rating"])
@@ -174,34 +215,31 @@ def run_trial(dataset_label, embed_dim, meta_dim, seed, splits, info, user_idx, 
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         optimizer = torch.optim.Adam(model.parameters(), lr=BEST_LR, weight_decay=WEIGHT_DECAY)
         loss_fn = nn.MSELoss()
-        val_pred_model = NCFPredictor(model, val, use_features=True)
 
         for epoch in range(1, MAX_EPOCHS + 1):
             model.train()
             perm = torch.randperm(n_train, device=device)
-            running_loss = 0.0
+            running_loss = torch.zeros((), device=device, dtype=torch.float64)
 
             for start in range(0, n_train, BATCH_SIZE):
                 idx = perm[start : start + BATCH_SIZE]
                 pred = model(train["user"][idx], train["movie"][idx], train["features"][idx])
                 loss = loss_fn(pred, train["rating"][idx])
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-                running_loss += loss.item() * len(idx)
+                running_loss += loss.detach().to(torch.float64) * len(idx)
 
             epochs_run = epoch
-            train_rmse = (running_loss / n_train) ** 0.5
-            val_p = torch.from_numpy(
-                val_pred_model.predict(np.arange(len(val["rating"])))
-            ).to(device)
-            val_rmse = float(torch.sqrt(((val_p - val["rating"]) ** 2).mean()))
+            train_rmse = float(torch.sqrt(running_loss / n_train).item())
+            val_rmse = evaluate_val_rmse_gpu(model, val)
 
             print(
                 f"  [embed={embed_dim} | meta={meta_dim} | seed={seed}] "
                 f"Epoch {epoch:02d}/{MAX_EPOCHS:02d} | "
-                f"train RMSE {train_rmse:.4f} | val RMSE {val_rmse:.4f}"
+                f"train RMSE {train_rmse:.4f} | val RMSE {val_rmse:.4f}",
+                flush=True,
             )
 
             epoch_records.append({
@@ -218,7 +256,10 @@ def run_trial(dataset_label, embed_dim, meta_dim, seed, splits, info, user_idx, 
             })
 
             if np.isnan(val_rmse) or np.isinf(val_rmse):
-                print(f"  [Diverged] embed={embed_dim}, meta={meta_dim}, seed={seed} at epoch {epoch}")
+                print(
+                    f"  [Diverged] embed={embed_dim}, meta={meta_dim}, seed={seed} at epoch {epoch}",
+                    flush=True,
+                )
                 break
 
             if val_rmse < best["val_rmse"] - 1e-4:
@@ -227,7 +268,7 @@ def run_trial(dataset_label, embed_dim, meta_dim, seed, splits, info, user_idx, 
             else:
                 stale += 1
                 if stale >= PATIENCE:
-                    print(f"  [Early Stop] No val improvement for {PATIENCE} epochs")
+                    print(f"  [Early Stop] No val improvement for {PATIENCE} epochs", flush=True)
                     break
 
     trial_summary = {
@@ -253,7 +294,7 @@ def run_trial(dataset_label, embed_dim, meta_dim, seed, splits, info, user_idx, 
         rec["train_time_s"] = res["time_s"]
         rec["train_mem_mb"] = res["mem_mb"]
 
-    del model, optimizer, val_pred_model
+    del model, optimizer
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -276,7 +317,6 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
     for dataset_label, df_ds in history_df.groupby("dataset"):
         safe_prefix = dataset_label.lower().replace("-", "")
 
-        # Extract one row per (embed_dim, meta_dim, seed) trial
         trials = (
             df_ds.drop_duplicates(subset=["embed_dim", "meta_dim", "seed"])
             .loc[lambda d: np.isfinite(d["best_val_rmse"])]
@@ -285,7 +325,6 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
         if trials.empty:
             continue
 
-        # Aggregate mean per (embed_dim, meta_dim) and rank best -> worst
         stats = (
             trials.groupby(["embed_dim", "meta_dim"], as_index=False)
             .agg(
@@ -313,7 +352,6 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
                 (trials["embed_dim"] == e_dim) & (trials["meta_dim"] == m_dim)
             ]["best_val_rmse"].values
 
-            # Slight horizontal jitter around tick `idx` so overlapping seed points stay visible
             jitter = rng.uniform(-0.14, 0.14, size=len(seed_vals))
             ax.scatter(
                 np.full(len(seed_vals), idx) + jitter,
@@ -325,7 +363,6 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
                 label="Individual Seed" if idx == 0 else None,
             )
 
-        # Plot red diamonds for Mean Val RMSE
         ax.scatter(
             np.arange(len(stats)),
             stats["mean_val_rmse"].values,
@@ -338,7 +375,6 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
             label="Mean Val RMSE",
         )
 
-        # Dashed horizontal reference line at the lowest mean Val RMSE
         lowest_mean = float(stats["mean_val_rmse"].min())
         ax.axhline(
             lowest_mean,
@@ -362,7 +398,7 @@ def plot_seed_stability(history_df, out_dir, top_n=8):
         out_path = os.path.join(out_dir, f"{safe_prefix}_embed_seed_stability.png")
         plt.savefig(out_path, dpi=300)
         plt.close(fig)
-        print(f"Saved seed-to-seed stability plot to: '{out_path}'")
+        print(f"Saved seed-to-seed stability plot to: '{out_path}'", flush=True)
 
 
 def generate_comparison_plots(agg_df, out_dir):
@@ -622,114 +658,111 @@ def generate_comparison_plots(agg_df, out_dir):
         plt.savefig(p3, dpi=300)
         plt.close(fig)
 
-        print(f"Saved 5-seed embedding tuning plots for {dataset_label} in '{out_dir}'")
+        print(f"Saved 5-seed embedding tuning plots for {dataset_label} in '{out_dir}'", flush=True)
 
 
 # =====================================================================
-# Main Tuning Loop (Commented Out)
+# Main Tuning Loop
 # =====================================================================
 
-# def main():
-#     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-#     print(f"Using device: {device} | Fixed: {BEST_OPTIMIZER} (lr={BEST_LR}) | Seeds: {SEEDS}")
-#
-#     os.makedirs(PLOT_DIR, exist_ok=True)
-#     all_epoch_history = []
-#     all_trial_summaries = []
-#
-#     for dataset_label, loader in TUNE_DATASETS:
-#         print(f"\n{'=' * 65}\n=== TUNING EMBEDDING DIMS (5 SEEDS) ON: {dataset_label} ===\n{'=' * 65}")
-#         df = loader()
-#         splits, meta, info = prepare_data(df, device)
-#         user_idx, item_idx = split_user_item_features(info["feature_cols"])
-#
-#         # Drop test tensor and meta immediately so it cannot be touched during tuning
-#         del df, meta, splits["test"]
-#         gc.collect()
-#
-#         for embed_dim in EMBED_DIMS:
-#             for meta_dim in META_DIMS:
-#                 is_base = (embed_dim == BASELINE_EMBED_DIM) and (meta_dim == BASELINE_META_DIM)
-#                 tag = " [BASELINE DIMS]" if is_base else ""
-#                 print(f"\n--- embed_dim={embed_dim}, meta_dim={meta_dim}{tag} ---")
-#
-#                 seed_val_rmses = []
-#                 for seed in SEEDS:
-#                     summary, epoch_records = run_trial(
-#                         dataset_label,
-#                         embed_dim,
-#                         meta_dim,
-#                         seed,
-#                         splits,
-#                         info,
-#                         user_idx,
-#                         item_idx,
-#                         device,
-#                     )
-#                     all_trial_summaries.append(summary)
-#                     all_epoch_history.extend(epoch_records)
-#                     seed_val_rmses.append(summary["best_val_rmse"])
-#
-#                     print(
-#                         f"  >> seed={seed} | Best Epoch={summary['best_epoch']:02d} | "
-#                         f"Train RMSE={summary['best_train_rmse']:.4f} | "
-#                         f"Val RMSE={summary['best_val_rmse']:.4f} | "
-#                         f"Time={summary['train_time_s']:.1f}s"
-#                     )
-#
-#                 print(
-#                     f"==> 5-Seed Summary (embed={embed_dim}, meta={meta_dim}): "
-#                     f"Val RMSE = {np.mean(seed_val_rmses):.4f} ± {np.std(seed_val_rmses, ddof=1):.4f}"
-#                 )
-#
-#         del splits
-#         gc.collect()
-#         if device.type == "cuda":
-#             torch.cuda.empty_cache()
-#
-#     history_df = pd.DataFrame(all_epoch_history)
-#     history_df.to_csv(HISTORY_CSV, index=False)
-#     print(f"\nSaved full per-seed epoch history to '{HISTORY_CSV}'")
-#
-#     summary_df = pd.DataFrame(all_trial_summaries)
-#     valid_df = summary_df[np.isfinite(summary_df["best_val_rmse"])]
-#
-#     agg_df = (
-#         valid_df.groupby(["dataset", "optimizer", "lr", "embed_dim", "meta_dim", "n_params"], as_index=False)
-#         .agg(
-#             n_seeds=("seed", "count"),
-#             best_epoch_mean=("best_epoch", "mean"),
-#             train_rmse_mean=("best_train_rmse", "mean"),
-#             train_rmse_std=("best_train_rmse", "std"),
-#             val_rmse_mean=("best_val_rmse", "mean"),
-#             val_rmse_std=("best_val_rmse", "std"),
-#             train_time_mean=("train_time_s", "mean"),
-#             train_time_std=("train_time_s", "std"),
-#         )
-#         .sort_values(["dataset", "val_rmse_mean"])
-#     )
-#     agg_df.to_csv(SUMMARY_CSV, index=False)
-#     print(f"Saved 5-seed aggregated summary to '{SUMMARY_CSV}'")
-#
-#     print("\n=== 5-SEED EMBEDDING DIMENSIONS LEADERBOARD (VALIDATION ONLY) ===")
-#     print(agg_df.to_string(index=False))
-#
-#     generate_comparison_plots(agg_df, PLOT_DIR)
-#     plot_seed_stability(history_df, PLOT_DIR)
+def main():
+    device = get_gpu_device(require_gpu=True)
+    print(f"Fixed: {BEST_OPTIMIZER} (lr={BEST_LR}) | Seeds: {SEEDS}", flush=True)
 
+    os.makedirs(PLOT_DIR, exist_ok=True)
+    all_epoch_history = []
+    all_trial_summaries = []
 
-# =====================================================================
-# Generate Plots from Existing CSV Data
-# =====================================================================
+    for dataset_label, loader in TUNE_DATASETS:
+        print(f"\n{'=' * 65}\n=== TUNING EMBEDDING DIMS (5 SEEDS) ON: {dataset_label} ===\n{'=' * 65}", flush=True)
+        df = loader()
+        splits, meta, info = prepare_data(df, device)
+        user_idx, item_idx = split_user_item_features(info["feature_cols"])
 
-def plot_from_existing_csv():
-    if not os.path.exists(HISTORY_CSV):
-        raise FileNotFoundError(f"Could not find existing history CSV at: {HISTORY_CSV}")
+        # Ensure all train/val tensors reside on GPU
+        for split_name in ("train", "val"):
+            for k, v in splits[split_name].items():
+                if torch.is_tensor(v) and v.device != device:
+                    splits[split_name][k] = v.to(device, non_blocking=True)
 
-    history_df = pd.read_csv(HISTORY_CSV)
-    plot_seed_stability(history_df, PLOT_DIR, top_n=8)
+        # Drop test tensor and meta immediately so it cannot be touched during tuning
+        del df, meta, splits["test"]
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+        for embed_dim in EMBED_DIMS:
+            for meta_dim in META_DIMS:
+                is_base = (embed_dim == BASELINE_EMBED_DIM) and (meta_dim == BASELINE_META_DIM)
+                tag = " [BASELINE DIMS]" if is_base else ""
+                print(f"\n--- embed_dim={embed_dim}, meta_dim={meta_dim}{tag} ---", flush=True)
+
+                seed_val_rmses = []
+                for seed in SEEDS:
+                    summary, epoch_records = run_trial(
+                        dataset_label,
+                        embed_dim,
+                        meta_dim,
+                        seed,
+                        splits,
+                        info,
+                        user_idx,
+                        item_idx,
+                        device,
+                    )
+                    all_trial_summaries.append(summary)
+                    all_epoch_history.extend(epoch_records)
+                    seed_val_rmses.append(summary["best_val_rmse"])
+
+                    print(
+                        f"  >> seed={seed} | Best Epoch={summary['best_epoch']:02d} | "
+                        f"Train RMSE={summary['best_train_rmse']:.4f} | "
+                        f"Val RMSE={summary['best_val_rmse']:.4f} | "
+                        f"Time={summary['train_time_s']:.1f}s",
+                        flush=True,
+                    )
+
+                print(
+                    f"==> 5-Seed Summary (embed={embed_dim}, meta={meta_dim}): "
+                    f"Val RMSE = {np.mean(seed_val_rmses):.4f} ± {np.std(seed_val_rmses, ddof=1):.4f}",
+                    flush=True,
+                )
+
+        del splits
+        gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    history_df = pd.DataFrame(all_epoch_history)
+    history_df.to_csv(HISTORY_CSV, index=False)
+    print(f"\nSaved full per-seed epoch history to '{HISTORY_CSV}'", flush=True)
+
+    summary_df = pd.DataFrame(all_trial_summaries)
+    valid_df = summary_df[np.isfinite(summary_df["best_val_rmse"])]
+
+    agg_df = (
+        valid_df.groupby(["dataset", "optimizer", "lr", "embed_dim", "meta_dim", "n_params"], as_index=False)
+        .agg(
+            n_seeds=("seed", "count"),
+            best_epoch_mean=("best_epoch", "mean"),
+            train_rmse_mean=("best_train_rmse", "mean"),
+            train_rmse_std=("best_train_rmse", "std"),
+            val_rmse_mean=("best_val_rmse", "mean"),
+            val_rmse_std=("best_val_rmse", "std"),
+            train_time_mean=("train_time_s", "mean"),
+            train_time_std=("train_time_s", "std"),
+        )
+        .sort_values(["dataset", "val_rmse_mean"])
+    )
+    agg_df.to_csv(SUMMARY_CSV, index=False)
+    print(f"Saved 5-seed aggregated summary to '{SUMMARY_CSV}'", flush=True)
+
+    print("\n=== 5-SEED EMBEDDING DIMENSIONS LEADERBOARD (VALIDATION ONLY) ===", flush=True)
+    print(agg_df.to_string(index=False), flush=True)
+
+    generate_comparison_plots(agg_df, PLOT_DIR)
+    plot_seed_stability(history_df, PLOT_DIR)
 
 
 if __name__ == "__main__":
-    # main()
-    plot_from_existing_csv()
+    main()

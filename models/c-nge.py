@@ -30,7 +30,7 @@ MLP_LAYERS = (64, 32, 16)     # 3-layer halving ReLU MLP (Section 5.7; 32->16->8
 DROPOUT = 0.2                 # Lowest validation RMSE on MovieLens 1M at 20% (Fig. 5)
 LEARNING_RATE = 0.001         # Evaluated {0.0001, 0.0005, 0.001}
 BATCH_SIZE = 512              # Evaluated {128, 256, 512} (1024 is not in the paper)
-WEIGHT_DECAY = 0.0            # Not used in the paper (standard Adam without L2 penalty)
+WEIGHT_DECAY = 1e-5            # Not used in the paper (standard Adam without L2 penalty)
 
 # Labels are split on the first '_' by save_results: Algorithm 'C-NGE', Dataset 'preprocessed'/'scaled'
 DATASETS = [

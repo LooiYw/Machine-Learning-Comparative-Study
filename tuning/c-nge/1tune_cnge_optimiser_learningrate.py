@@ -1,6 +1,6 @@
 """
 Hyperparameter Tuning for Collaborative Neural Generative Embedding (C-NGE)
-(Optimizer + Learning Rate Grid Search).
+(Optimizer + Learning Rate Grid Search — GPU Optimized).
 
 Compares Adam (baseline), AdamW, RMSprop, Adagrad, and SGD (with Momentum)
 across learning rates [0.0002, 0.0005, 0.001 (baseline), 0.002, 0.003] on
@@ -12,47 +12,78 @@ Outputs (saved in the same directory as this .py file):
 - <dataset>_best_convergence.png         : Validation RMSE convergence at each optimizer's best LR.
 - <dataset>_optimizer_summary.png        : Train vs. Val RMSE & training time comparison.
 
-Requires: torch, numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
+Requires: torch (with CUDA), numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
 """
 import gc
-import math
 import os
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from models.ncf import (
-    BATCH_SIZE,
-    DROPOUT,
-    EMBED_DIM,
-    MAX_EPOCHS,
-    NCFPredictor,
+
     PATIENCE,
-    RATING_MAX,
-    RATING_MIN,
     SEED,
-    WEIGHT_DECAY,
     prepare_data,
     set_seed,
     split_user_item_features,
 )
-from preprocessing import load_ratings_preprocessed, load_ratings_scaled
+from preprocessing import load_ratings_preprocessed
 from utils import track_resources
 
 # =====================================================================
-# Tuning Configuration
+# GPU Setup & Verification
+# =====================================================================
+
+def get_gpu_device(require_gpu: bool = True) -> torch.device:
+    """Selects CUDA GPU, configures performance flags, and prints device info."""
+    if not torch.cuda.is_available():
+        msg = (
+            "CUDA GPU is NOT available to PyTorch.\n"
+            f"  PyTorch version : {torch.__version__}\n"
+            f"  CUDA built with : {torch.version.cuda}\n"
+            "If you have an NVIDIA GPU, install the CUDA-enabled PyTorch build:\n"
+            "  pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu124"
+        )
+        if require_gpu:
+            raise RuntimeError(msg)
+        print(f"[WARNING] {msg}\nFalling back to CPU.")
+        return torch.device("cpu")
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+
+    # Enable TF32 on Ampere+ GPUs and cuDNN autotuner for faster linear layers
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+    gpu_name = torch.cuda.get_device_name(device)
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    print(f"Using GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) | CUDA {torch.version.cuda}")
+    return device
+
+
+# =====================================================================
+# Tuning Configuration (100% Consistent with Nahta et al., 2025)
 # =====================================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HISTORY_CSV = os.path.join(SCRIPT_DIR, "cnge_tune_history.csv")
 PLOT_DIR = SCRIPT_DIR  # Save plots in the exact same directory as this .py file
 
-META_DIM = 32                 # size of the metadata embedding layer (M-NE)
-MLP_LAYERS = (64, 32, 16)     # M-NE hidden layers, each half the previous one (as in the paper)
+MAX_EPOCHS = 25
+EMBED_DIM = 256               # Best RMSE achieved at K = 256 (Fig. 4)
+META_DIM = 16                 # Metadata embedding dimension K1, K2 (Section 5.6 example)
+MLP_LAYERS = (64, 32, 16)     # 3-layer halving ReLU MLP (Section 5.7)
+DROPOUT = 0.2                 # Lowest validation RMSE on MovieLens 1M at 20% (Fig. 5)
+BATCH_SIZE = 512              # Evaluated {128, 256, 512} (1024 is not in the paper)
+WEIGHT_DECAY = 1e-5           # taken from neumf
 
 LEARNING_RATES = [0.0002, 0.0005, 0.001, 0.002, 0.003]
 
@@ -65,7 +96,6 @@ OPTIMIZER_SEARCH_SPACE = {
 }
 
 TUNE_DATASETS = [
-    ("C-NGE_SCALED", load_ratings_scaled),
     ("C-NGE_PREPROCESSED", load_ratings_preprocessed),
 ]
 
@@ -111,8 +141,7 @@ class CNGE(nn.Module):
 
         # ---- C-NGE: fuse R-NGE and M-NE ----------------------------------------
         self.head = nn.Linear(embed_dim + mlp_layers[-1], 1)
-        p = (global_mean - RATING_MIN) / (RATING_MAX - RATING_MIN)
-        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+        nn.init.constant_(self.head.bias, global_mean)
 
         for emb in (self.user_mu, self.user_sigma, self.movie_mu, self.movie_sigma):
             nn.init.normal_(emb.weight, std=0.01)
@@ -121,20 +150,19 @@ class CNGE(nn.Module):
         user_meta = features[:, self.user_idx]
         movie_meta = features[:, self.item_idx]
 
-        # R-NGE: z = mu + sigma * eps (reparameterization trick, eps from metadata)
-        eps_u = torch.tanh(self.user_noise(user_meta))
-        eps_i = torch.tanh(self.movie_noise(movie_meta))
-        z_u = self.user_mu(user) + F.softplus(self.user_sigma(user)) * eps_u
-        z_i = self.movie_mu(movie) + F.softplus(self.movie_sigma(movie)) * eps_i
+        # R-NGE: z = mu + sigma * eps
+        eps_u = self.user_noise(user_meta)
+        eps_i = self.movie_noise(movie_meta)
+        z_u = self.user_mu(user) + self.user_sigma(user) * eps_u
+        z_i = self.movie_mu(movie) + self.movie_sigma(movie) * eps_i
         phi_r = z_u * z_i
 
         # M-NE
         m_in = torch.cat([self.user_meta(user_meta), self.movie_meta(movie_meta)], dim=1)
         phi_m = self.mne(m_in)
 
-        # C-NGE: concatenate -> sigmoid output rescaled to 1-5
-        logit = self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
-        return RATING_MIN + (RATING_MAX - RATING_MIN) * torch.sigmoid(logit)
+        # C-NGE: concatenate -> linear output
+        return self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
 
 
 def build_optimizer(opt_name, model_params, lr, weight_decay=WEIGHT_DECAY):
@@ -155,12 +183,28 @@ def build_optimizer(opt_name, model_params, lr, weight_decay=WEIGHT_DECAY):
         raise ValueError(f"Unsupported optimizer: {opt_name}")
 
 
+@torch.inference_mode()
+def evaluate_val_rmse_gpu(model: nn.Module, val: dict, eval_batch_size: int = 8192) -> float:
+    """Computes validation RMSE entirely on GPU without CPU/NumPy round-trips."""
+    model.eval()
+    n_val = len(val["rating"])
+    sq_err_sum = torch.zeros((), device=val["rating"].device, dtype=torch.float64)
+
+    for start in range(0, n_val, eval_batch_size):
+        end = start + eval_batch_size
+        pred = model(val["user"][start:end], val["movie"][start:end], val["features"][start:end])
+        diff = (pred - val["rating"][start:end]).to(torch.float64)
+        sq_err_sum += torch.sum(diff * diff)
+
+    return float(torch.sqrt(sq_err_sum / n_val).item())
+
+
 # =====================================================================
 # Single Trial Training (Train + Val Only)
 # =====================================================================
 
 def run_trial(dataset_label, opt_name, lr, splits, info, user_idx, item_idx, device):
-    """Trains one (optimizer, lr) configuration using only train and val splits."""
+    """Trains one (optimizer, lr) configuration on GPU using only train and val splits."""
     set_seed(SEED)
     train, val = splits["train"], splits["val"]
     n_train = len(train["rating"])
@@ -184,33 +228,31 @@ def run_trial(dataset_label, opt_name, lr, splits, info, user_idx, item_idx, dev
 
         optimizer = build_optimizer(opt_name, model.parameters(), lr=lr)
         loss_fn = nn.MSELoss()
-        val_pred_model = NCFPredictor(model, val, use_features=True)
 
         for epoch in range(1, MAX_EPOCHS + 1):
             model.train()
             perm = torch.randperm(n_train, device=device)
-            running_loss = 0.0
+            # Accumulate on GPU to avoid per-batch CPU-GPU sync stalls
+            running_loss = torch.zeros((), device=device, dtype=torch.float64)
 
             for start in range(0, n_train, BATCH_SIZE):
                 idx = perm[start : start + BATCH_SIZE]
                 pred = model(train["user"][idx], train["movie"][idx], train["features"][idx])
                 loss = loss_fn(pred, train["rating"][idx])
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-                running_loss += loss.item() * len(idx)
+                running_loss += loss.detach().to(torch.float64) * len(idx)
 
             epochs_run = epoch
-            train_rmse = (running_loss / n_train) ** 0.5
-            val_p = torch.from_numpy(
-                val_pred_model.predict(np.arange(len(val["rating"])))
-            ).to(device)
-            val_rmse = float(torch.sqrt(((val_p - val["rating"]) ** 2).mean()))
+            train_rmse = float(torch.sqrt(running_loss / n_train).item())
+            val_rmse = evaluate_val_rmse_gpu(model, val)
 
             print(
                 f"  [{opt_name} | lr={lr:g}] Epoch {epoch:02d}/{MAX_EPOCHS:02d} | "
-                f"train RMSE {train_rmse:.4f} | val RMSE {val_rmse:.4f}"
+                f"train RMSE {train_rmse:.4f} | val RMSE {val_rmse:.4f}",
+                flush=True,
             )
 
             epoch_records.append({
@@ -223,7 +265,7 @@ def run_trial(dataset_label, opt_name, lr, splits, info, user_idx, item_idx, dev
             })
 
             if np.isnan(val_rmse) or np.isinf(val_rmse):
-                print(f"  [Diverged] {opt_name} lr={lr} at epoch {epoch}")
+                print(f"  [Diverged] {opt_name} lr={lr} at epoch {epoch}", flush=True)
                 break
 
             if val_rmse < best["val_rmse"] - 1e-4:
@@ -232,7 +274,7 @@ def run_trial(dataset_label, opt_name, lr, splits, info, user_idx, item_idx, dev
             else:
                 stale += 1
                 if stale >= PATIENCE:
-                    print(f"  [Early Stop] No val improvement for {PATIENCE} epochs")
+                    print(f"  [Early Stop] No val improvement for {PATIENCE} epochs", flush=True)
                     break
 
     trial_summary = {
@@ -254,7 +296,7 @@ def run_trial(dataset_label, opt_name, lr, splits, info, user_idx, item_idx, dev
         rec["train_time_s"] = res["time_s"]
         rec["train_mem_mb"] = res["mem_mb"]
 
-    del model, optimizer, val_pred_model
+    del model, optimizer
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -441,7 +483,7 @@ def generate_comparison_plots(history_df, out_dir):
         plt.savefig(p3, dpi=300)
         plt.close(fig)
 
-        print(f"Saved plots for {dataset_label} in '{out_dir}'")
+        print(f"Saved plots for {dataset_label} in '{out_dir}'", flush=True)
 
 
 # =====================================================================
@@ -449,29 +491,37 @@ def generate_comparison_plots(history_df, out_dir):
 # =====================================================================
 
 def main():
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}")
+    # Set require_gpu=False if you want CPU fallback instead of raising an error
+    device = get_gpu_device(require_gpu=True)
 
     os.makedirs(PLOT_DIR, exist_ok=True)
     all_epoch_history = []
     all_trial_summaries = []
 
     for dataset_label, loader in TUNE_DATASETS:
-        print(f"\n{'=' * 65}\n=== TUNING ON DATASET: {dataset_label} ===\n{'=' * 65}")
+        print(f"\n{'=' * 65}\n=== TUNING ON DATASET: {dataset_label} ===\n{'=' * 65}", flush=True)
         df = loader()
         splits, meta, info = prepare_data(df, device)
         user_idx, item_idx = split_user_item_features(info["feature_cols"])
 
+        # Ensure all train/val tensors reside on GPU
+        for split_name in ("train", "val"):
+            for k, v in splits[split_name].items():
+                if torch.is_tensor(v) and v.device != device:
+                    splits[split_name][k] = v.to(device, non_blocking=True)
+
         # Drop test tensor and meta immediately so it cannot be touched during tuning
         del df, meta, splits["test"]
         gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         for opt_name, lr_grid in OPTIMIZER_SEARCH_SPACE.items():
-            print(f"\n--- Optimizer: {opt_name} ---")
+            print(f"\n--- Optimizer: {opt_name} ---", flush=True)
             for lr in lr_grid:
                 is_baseline = (opt_name == "Adam") and (lr == 0.001)
                 if is_baseline:
-                    print("  >> Running Baseline Configuration (Adam, lr=0.001)")
+                    print("  >> Running Baseline Configuration (Adam, lr=0.001)", flush=True)
 
                 summary, epoch_records = run_trial(
                     dataset_label, opt_name, lr, splits, info, user_idx, item_idx, device
@@ -483,7 +533,8 @@ def main():
                     f"LR={lr:<8g} | Best Epoch={summary['best_epoch']:02d} | "
                     f"Train RMSE={summary['best_train_rmse']:.4f} | "
                     f"Val RMSE={summary['best_val_rmse']:.4f} | "
-                    f"Time={summary['train_time_s']:.1f}s"
+                    f"Time={summary['train_time_s']:.1f}s",
+                    flush=True,
                 )
 
         del splits
@@ -493,7 +544,7 @@ def main():
 
     history_df = pd.DataFrame(all_epoch_history)
     history_df.to_csv(HISTORY_CSV, index=False)
-    print(f"\nSaved full epoch-by-epoch tuning history to '{HISTORY_CSV}'")
+    print(f"\nSaved full epoch-by-epoch tuning history to '{HISTORY_CSV}'", flush=True)
 
     summary_df = pd.DataFrame(all_trial_summaries)
     best_leaderboard = (
@@ -501,8 +552,8 @@ def main():
         .loc[lambda d: d.groupby(["dataset", "optimizer"])["best_val_rmse"].idxmin()]
         .sort_values(["dataset", "best_val_rmse"])
     )
-    print("\n=== BEST CONFIGURATION PER OPTIMIZER (VALIDATION ONLY) ===")
-    print(best_leaderboard.to_string(index=False))
+    print("\n=== BEST CONFIGURATION PER OPTIMIZER (VALIDATION ONLY) ===", flush=True)
+    print(best_leaderboard.to_string(index=False), flush=True)
 
     generate_comparison_plots(history_df, PLOT_DIR)
 

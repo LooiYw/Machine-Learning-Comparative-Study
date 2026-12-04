@@ -1,30 +1,27 @@
 """
 Hyperparameter Tuning for Collaborative Neural Generative Embedding (C-NGE)
-Stage 2: M-NE Activation Function Sweep (10-Seed Average).
+Stage 2: M-NE Activation Function Sweep (Multi-Seed Average — GPU Optimized).
 
-Fixes:
-  - Optimizer = Adam, Learning Rate = 0.003 (winner from Stage 0)
-  - embed_dim = 32, meta_dim = 64 (winner from Stage 1)
+Aligned with Stage 1 (Script 1) CNGE formulation, hyperparameters, and GPU evaluation.
 
 Execution Flow:
-  1. Runs Seed 1 across all M-NE activations (ReLU, LeakyReLU, GELU, ELU, SiLU)
+1. Runs Seed 1 across all M-NE activations (ReLU, LeakyReLU, GELU, ELU, SiLU)
      and immediately saves the Seed 1 bar chart (`cngescaled_activation_seed1_summary.png`).
-  2. Runs Seeds 2-10 across all M-NE activations.
-  3. Aggregates all 10 seeds and generates the final 10-seed plots.
+2. Runs remaining seeds across all M-NE activations.
+3. Aggregates all seeds and generates the final multi-seed plots.
 
 Outputs (saved in the same directory as this .py file):
-- cnge_activation_seed1_summary.csv           : Seed 1 summary table.
-- cngescaled_activation_seed1_summary.png     : Immediate Seed 1 Train vs. Val RMSE bar chart & time.
-- cnge_activation_tune_history.csv            : Full 10-seed epoch-level tuning history (train/val only).
-- cnge_activation_seed_summary.csv            : 10-seed aggregated mean & std summary per activation.
-- cngescaled_activation_10seed_summary.png    : 10-seed Train vs. Val RMSE bar chart (with orange lowest-RMSE line) & time.
-- cngescaled_activation_10seed_convergence.png: 10-seed mean validation RMSE convergence curves (+/- 1 SD).
-- cngescaled_activation_10seed_stability.png  : Seed-to-Seed Stability strip/diamond plot across activations.
+- cnge_activation_seed1_summary.csv              : Seed 1 summary table.
+- cngescaled_activation_seed1_summary.png        : Immediate Seed 1 Train vs. Val RMSE bar chart & time.
+- cnge_activation_tune_history.csv               : Full multi-seed epoch-level tuning history (train/val only).
+- cnge_activation_seed_summary.csv               : Multi-seed aggregated mean & std summary per activation.
+- cngescaled_activation_<N>seed_summary.png      : Multi-seed Train vs. Val RMSE bar chart & time.
+- cngescaled_activation_<N>seed_convergence.png  : Multi-seed mean validation RMSE convergence curves (+/- 1 SD).
+- cngescaled_activation_<N>seed_stability.png    : Seed-to-Seed Stability strip/diamond plot across activations.
 
-Requires: torch, numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
+Requires: torch (with CUDA), numpy, pandas, matplotlib, pyarrow, scikit-learn, psutil
 """
 import gc
-import math
 import os
 
 import matplotlib
@@ -34,18 +31,11 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from models.ncf import (
-    BATCH_SIZE,
-    DROPOUT,
     MAX_EPOCHS,
-    NCFPredictor,
     PATIENCE,
-    RATING_MAX,
-    RATING_MIN,
     SEED,
-    WEIGHT_DECAY,
     prepare_data,
     set_seed,
     split_user_item_features,
@@ -53,8 +43,40 @@ from models.ncf import (
 from preprocessing import load_ratings_scaled
 from utils import track_resources
 
+
 # =====================================================================
-# Tuning Configuration
+# GPU Setup & Verification (Aligned with Script 1)
+# =====================================================================
+
+def get_gpu_device(require_gpu: bool = True) -> torch.device:
+    """Selects CUDA GPU, configures performance flags, and prints device info."""
+    if not torch.cuda.is_available():
+        msg = (
+            "CUDA GPU is NOT available to PyTorch.\n"
+            f"  PyTorch version : {torch.__version__}\n"
+            f"  CUDA built with : {torch.version.cuda}\n"
+            "Install the CUDA-enabled PyTorch build:\n"
+            "  pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu128"
+        )
+        if require_gpu:
+            raise RuntimeError(msg)
+        print(f"[WARNING] {msg}\nFalling back to CPU.", flush=True)
+        return torch.device("cpu")
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.benchmark = True
+
+    gpu_name = torch.cuda.get_device_name(device)
+    vram_gb = torch.cuda.get_device_properties(device).total_memory / (1024 ** 3)
+    print(f"Using GPU: {gpu_name} ({vram_gb:.1f} GB VRAM) | CUDA {torch.version.cuda}", flush=True)
+    return device
+
+
+# =====================================================================
+# Tuning Configuration (Aligned with Script 1)
 # =====================================================================
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -66,24 +88,27 @@ PLOT_DIR = SCRIPT_DIR  # Save plots in the exact same directory as this .py file
 # Fixed winners from Stage 0 (Optimizer + LR) and Stage 1 (Embedding Dimensions)
 BEST_OPTIMIZER = "Adam"
 BEST_LR = 0.003
-BEST_EMBED_DIM = 32
-BEST_META_DIM = 64
+BEST_EMBED_DIM = 8
+BEST_META_DIM = 8
 
-# Fixed M-NE tower & dropout (to be tuned in subsequent stages)
+# Paper-consistent fixed hyperparameters (explicitly matching Script 1)
 MLP_LAYERS = (64, 32, 16)
+DROPOUT = 0.2
+BATCH_SIZE = 512
+WEIGHT_DECAY = 1e-5
 
-# 10 seeds (first 5 preserved in exact order + 5 additional seeds)
+# Seeds (first 5 preserved in exact order + optional additional seeds)
 SEEDS = [
     SEED,
     SEED + 60,
     SEED + 160,
     SEED + 260,
     SEED + 360,
-    SEED + 460,
-    SEED + 560,
-    SEED + 660,
-    SEED + 760,
-    SEED + 860,
+    # SEED + 460,
+    # SEED + 560,
+    # SEED + 660,
+    # SEED + 760,
+    # SEED + 860,
 ]
 
 # M-NE activation function search space
@@ -112,7 +137,7 @@ def build_activation(act_name: str) -> nn.Module:
 
 
 # =====================================================================
-# C-NGE Model Definition
+# C-NGE Model Definition (Aligned with Script 1)
 # =====================================================================
 
 class CNGE(nn.Module):
@@ -157,8 +182,7 @@ class CNGE(nn.Module):
 
         # ---- C-NGE: fuse R-NGE and M-NE ----------------------------------------
         self.head = nn.Linear(embed_dim + mlp_layers[-1], 1)
-        p = (global_mean - RATING_MIN) / (RATING_MAX - RATING_MIN)
-        nn.init.constant_(self.head.bias, math.log(p / (1 - p)))
+        nn.init.constant_(self.head.bias, global_mean)
 
         for emb in (self.user_mu, self.user_sigma, self.movie_mu, self.movie_sigma):
             nn.init.normal_(emb.weight, std=0.01)
@@ -167,20 +191,35 @@ class CNGE(nn.Module):
         user_meta = features[:, self.user_idx]
         movie_meta = features[:, self.item_idx]
 
-        # R-NGE: z = mu + sigma * eps (reparameterization trick, eps from metadata)
-        eps_u = torch.tanh(self.user_noise(user_meta))
-        eps_i = torch.tanh(self.movie_noise(movie_meta))
-        z_u = self.user_mu(user) + F.softplus(self.user_sigma(user)) * eps_u
-        z_i = self.movie_mu(movie) + F.softplus(self.movie_sigma(movie)) * eps_i
+        # R-NGE: z = mu + sigma * eps
+        eps_u = self.user_noise(user_meta)
+        eps_i = self.movie_noise(movie_meta)
+        z_u = self.user_mu(user) + self.user_sigma(user) * eps_u
+        z_i = self.movie_mu(movie) + self.movie_sigma(movie) * eps_i
         phi_r = z_u * z_i
 
         # M-NE
         m_in = torch.cat([self.user_meta(user_meta), self.movie_meta(movie_meta)], dim=1)
         phi_m = self.mne(m_in)
 
-        # C-NGE: concatenate -> sigmoid output rescaled to 1-5
-        logit = self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
-        return RATING_MIN + (RATING_MAX - RATING_MIN) * torch.sigmoid(logit)
+        # C-NGE: concatenate -> linear output
+        return self.head(torch.cat([phi_r, phi_m], dim=1)).squeeze(1)
+
+
+@torch.inference_mode()
+def evaluate_val_rmse_gpu(model: nn.Module, val: dict, eval_batch_size: int = 8192) -> float:
+    """Computes validation RMSE entirely on GPU without CPU/NumPy round-trips."""
+    model.eval()
+    n_val = len(val["rating"])
+    sq_err_sum = torch.zeros((), device=val["rating"].device, dtype=torch.float64)
+
+    for start in range(0, n_val, eval_batch_size):
+        end = start + eval_batch_size
+        pred = model(val["user"][start:end], val["movie"][start:end], val["features"][start:end])
+        diff = (pred - val["rating"][start:end]).to(torch.float64)
+        sq_err_sum += torch.sum(diff * diff)
+
+    return float(torch.sqrt(sq_err_sum / n_val).item())
 
 
 # =====================================================================
@@ -188,7 +227,7 @@ class CNGE(nn.Module):
 # =====================================================================
 
 def run_trial(dataset_label, activation, seed, splits, info, user_idx, item_idx, device):
-    """Trains one (activation, seed) configuration using only train and val splits."""
+    """Trains one (activation, seed) configuration on GPU using only train and val splits."""
     set_seed(seed)
     train, val = splits["train"], splits["val"]
     n_train = len(train["rating"])
@@ -214,29 +253,25 @@ def run_trial(dataset_label, activation, seed, splits, info, user_idx, item_idx,
         n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
         optimizer = torch.optim.Adam(model.parameters(), lr=BEST_LR, weight_decay=WEIGHT_DECAY)
         loss_fn = nn.MSELoss()
-        val_pred_model = NCFPredictor(model, val, use_features=True)
 
         for epoch in range(1, MAX_EPOCHS + 1):
             model.train()
             perm = torch.randperm(n_train, device=device)
-            running_loss = 0.0
+            running_loss = torch.zeros((), device=device, dtype=torch.float64)
 
             for start in range(0, n_train, BATCH_SIZE):
                 idx = perm[start : start + BATCH_SIZE]
                 pred = model(train["user"][idx], train["movie"][idx], train["features"][idx])
                 loss = loss_fn(pred, train["rating"][idx])
 
-                optimizer.zero_grad()
+                optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-                running_loss += loss.item() * len(idx)
+                running_loss += loss.detach().to(torch.float64) * len(idx)
 
             epochs_run = epoch
-            train_rmse = (running_loss / n_train) ** 0.5
-            val_p = torch.from_numpy(
-                val_pred_model.predict(np.arange(len(val["rating"])))
-            ).to(device)
-            val_rmse = float(torch.sqrt(((val_p - val["rating"]) ** 2).mean()))
+            train_rmse = float(torch.sqrt(running_loss / n_train).item())
+            val_rmse = evaluate_val_rmse_gpu(model, val)
 
             print(
                 f"  [act={activation:<9} | seed={seed}] "
@@ -296,7 +331,7 @@ def run_trial(dataset_label, activation, seed, splits, info, user_idx, item_idx,
         rec["train_time_s"] = res["time_s"]
         rec["train_mem_mb"] = res["mem_mb"]
 
-    del model, optimizer, val_pred_model
+    del model, optimizer
     gc.collect()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -699,14 +734,14 @@ def generate_multiseed_plots(history_df, agg_df, out_dir):
 
 
 # =====================================================================
-# Main Tuning Loop (10 Seeds)
+# Main Tuning Loop
 # =====================================================================
 
 def main():
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = get_gpu_device(require_gpu=True)
     n_seeds = len(SEEDS)
     print(
-        f"Using device: {device} | Fixed: {BEST_OPTIMIZER} (lr={BEST_LR}), "
+        f"Fixed: {BEST_OPTIMIZER} (lr={BEST_LR}), "
         f"e={BEST_EMBED_DIM}, m={BEST_META_DIM} | {n_seeds} Seeds: {SEEDS}",
         flush=True,
     )
@@ -727,9 +762,17 @@ def main():
         splits, meta, info = prepare_data(df, device)
         user_idx, item_idx = split_user_item_features(info["feature_cols"])
 
+        # Ensure train and val tensors reside on GPU
+        for split_name in ("train", "val"):
+            for k, v in splits[split_name].items():
+                if torch.is_tensor(v) and v.device != device:
+                    splits[split_name][k] = v.to(device, non_blocking=True)
+
         # Drop test tensor and meta immediately so it cannot be touched during tuning
         del df, meta, splits["test"]
         gc.collect()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
         # -------------------------------------------------------------
         # PHASE 1: Run First Seed & Generate Immediate Bar Chart
@@ -773,7 +816,7 @@ def main():
         plot_seed1_barchart(seed1_df, PLOT_DIR)
 
         # -------------------------------------------------------------
-        # PHASE 2: Run Remaining 9 Seeds
+        # PHASE 2: Run Remaining Seeds
         # -------------------------------------------------------------
         print(
             f"\n>>> PHASE 2: Running Remaining {len(remaining_seeds)} Seeds {remaining_seeds} across all activations <<<",
@@ -811,7 +854,7 @@ def main():
             torch.cuda.empty_cache()
 
     # -----------------------------------------------------------------
-    # PHASE 3: Aggregate All 10 Seeds & Generate Final 10-Seed Plots
+    # PHASE 3: Aggregate All Seeds & Generate Final Multi-Seed Plots
     # -----------------------------------------------------------------
     history_df = pd.DataFrame(all_epoch_history)
     history_df.to_csv(HISTORY_CSV, index=False)
