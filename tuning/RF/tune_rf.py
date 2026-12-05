@@ -19,7 +19,7 @@ PLOTS_DIR = os.path.join(BASE_DIR, 'plot')
 HISTORY_FILE = os.path.join(BASE_DIR, 'rf_tune_history.csv')
 os.makedirs(PLOTS_DIR, exist_ok=True)
 
-# Baseline parameters (Official scikit-learn defaults; max_depth=15 memory guard on 1M rows)
+# Baseline parameters (Ref: Zhang et al., 2026, JCEIM; Cao, 2026, AJST)
 BASELINE_PARAMS = {
     'n_estimators': 100,
     'criterion': 'squared_error',
@@ -30,6 +30,7 @@ BASELINE_PARAMS = {
     'n_jobs': -1,
     'random_state': 42,
 }
+
 
 STAGE5_MAIN_TICKS = [50, 100, 200, 300, 400, 500, 600, 700]
 STAGE5_ZOOM_STEPS = [300, 350, 400, 450, 500, 550, 600, 650, 700]
