@@ -70,6 +70,22 @@ DATASET_GROUPS = {
     "scaled": lambda s: s.str.contains("scale", case=False),
 }
 
+# Fixed model-to-tab20 color mapping matching the reference chart
+_TAB20 = plt.get_cmap("tab20")
+MODEL_BASE_COLORS = {
+    "C-NGE": _TAB20(0),    # Blue
+    "NCF": _TAB20(1),      # Light Blue
+    "DEEPMF": _TAB20(2),   # Orange
+    "SAPR": _TAB20(3),     # Light Orange
+    "MTL": _TAB20(4),      # Green
+    "DT": _TAB20(5),       # Light Green
+    "XGB": _TAB20(6),      # Red
+    "RF": _TAB20(7),       # Light Red / Salmon
+    "KNN": _TAB20(8),      # Purple
+    "SVD": _TAB20(9),      # Light Purple / Lavender
+    "SVM": _TAB20(10),     # Brown
+}
+
 
 def _load_model_results(split="test", group=None):
     """Loads the tuned results CSV and returns one row per model for the given split
@@ -108,16 +124,22 @@ def _darken_and_mute(color, darken_factor=0.78, desaturate_factor=0.78):
     return (r, g, b, a)
 
 
-def _get_colors(n):
-    """Returns n distinct, slightly darker and lower-contrast colours."""
-    if n <= 10:
-        base_colors = [plt.get_cmap("tab10")(i) for i in range(n)]
-    elif n <= 20:
-        base_colors = [plt.get_cmap("tab20")(i) for i in range(n)]
-    else:
-        base_colors = [plt.get_cmap("turbo")(v) for v in np.linspace(0, 1, n)]
+def _get_colors(models):
+    """Returns model-specific colors matching the reference chart with reduced brightness."""
+    lookup = {k.upper(): v for k, v in MODEL_BASE_COLORS.items()}
+    fallback_idx = len(MODEL_BASE_COLORS)
 
-    return [_darken_and_mute(c, darken_factor=0.78, desaturate_factor=0.78) for c in base_colors]
+    colors = []
+    for model in models:
+        key = model.replace("\n", " ").strip().upper()
+        if key in lookup:
+            base = lookup[key]
+        else:
+            base = _TAB20(fallback_idx % 20)
+            fallback_idx += 1
+        colors.append(_darken_and_mute(base, darken_factor=0.78, desaturate_factor=0.78))
+
+    return colors
 
 
 def _label_bars(ax, bars, fmt="{:.3f}", fontsize=6):
@@ -147,7 +169,7 @@ def _plot_performance(df, models, metric_names, title, group, split, filename):
     x = np.arange(len(metrics))
     width = 0.8 / n_models
 
-    colors = _get_colors(n_models)
+    colors = _get_colors(models)
     fig, ax = plt.subplots(figsize=(max(6, 2.5 * len(metrics) + 3), 6))
     for i, model in enumerate(models):
         bars = ax.bar(
@@ -178,7 +200,7 @@ def _plot_cost(models, cost, group):
     cost = cost.astype(float)
     n_models, n_metrics = cost.shape
     labels = [m.replace("\n", " ") for m in models]
-    colors = _get_colors(n_models)
+    colors = _get_colors(models)
     y = np.arange(n_models)
 
     fig, axes = plt.subplots(
@@ -286,10 +308,10 @@ def tuned_model_comparison():
     Produces separate plots for preprocessed and scaled data from
     results/tuned_model_evaluation_results.csv.
     Which split each plotted value comes from:
-      - performance metrics (RMSE, R2, ...) : test
-      - training time                       : train
-      - predict time                        : test
-      - predict memory                      : test
+- performance metrics (RMSE, R2, ...) : test
+- training time                       : train
+- predict time                        : test
+- predict memory                      : test
     Output per group: RMSE, classification and R^2 performance plots,
     plus one cost chart.
     """
