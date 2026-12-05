@@ -550,9 +550,9 @@ def inspect_dataset(dataframe, file_name):
 # Run everything
 # ----------------------------------------------------------------------
 def main():
-    ratings = load_ratings_raw()
-    movies = load_movies()
-    users = load_users()
+    # ratings = load_ratings_raw()
+    # movies = load_movies()
+    # users = load_users()
 
     # inspect_dataset(users, "users")
     # inspect_dataset(movies, "movies")
