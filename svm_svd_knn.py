@@ -1,15 +1,17 @@
+import argparse
 import gc
 import os
+import random
 import sys
 import time
 import tracemalloc
+import numpy as np
 import pandas as pd
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import argparse
 import utils
 from utils import get_splits, evaluate, save_results
 from models.svm import build_model as build_svm, DATASETS as SVM_DATASETS, BASELINE_PARAMS as SVM_BASELINE
@@ -17,17 +19,39 @@ from models.svd import build_model as build_svd, DATASETS as SVD_DATASETS, SVD_B
 from models.knn import build_model as build_knn, DATASETS as KNN_DATASETS
 from tuning.knn.tune_knn import GpuKnnPredictor
 
+SEED = 42
 RESULTS_DIR = os.path.join(ROOT_DIR, 'results')
 TUNED_RESULTS_PATH = os.path.join(RESULTS_DIR, 'tuned_model_evaluation_results.csv')
+
+
+# Lock Python, NumPy, and PyTorch random seeds for reproducible evaluation
+def set_seed(seed=SEED):
+    random.seed(seed)
+    np.random.seed(seed)
+    try:
+        import torch
+        torch.manual_seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+
 
 # Hardcoded locked hyperparameters from Stage 1 + Stage 2 tuning on SCALED train/val
 LOCKED_PARAMS = {
     'SVM': {
-        **SVM_BASELINE,
-        'C': 0.001,
-        'loss': 'squared_epsilon_insensitive',
-        'dual': False,
-        'max_iter': 10,
+        'kernel': {'kernel': 'rbf', 'n_components': 300, 'gamma': None, 'random_state': 42},
+        'svr': {
+            **SVM_BASELINE,
+            'C': 1.0,
+            'epsilon': 0.1,
+            'tol': 1e-6,
+            'loss': 'squared_epsilon_insensitive',
+            'fit_intercept': True,
+            'intercept_scaling': 0.1,
+            'dual': False,
+            'max_iter': 25,
+        },
     },
     'SVD': {
         'svd': {**SVD_BASELINE, 'n_components': 55, 'n_iter': 2, 'n_oversamples': 5},
@@ -71,6 +95,7 @@ def clean_tuned_csv(target_path):
 def evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=False):
     model_rows = []
     for ds_label, ds_loader in datasets:
+        set_seed(SEED)
         print(f"\n--- Final Locked Evaluation (Train/Val/Test): {ds_label} ---")
         df = ds_loader()
         splits, meta = get_splits(df)
@@ -78,7 +103,12 @@ def evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=Fals
         gc.collect()
 
         X_train, y_train = splits['train']
-        model = builder(params['svd'], params['ridge'], params.get('poly')) if algo_name == 'SVD' else builder(params)
+        if algo_name == 'SVD':
+            model = builder(params['svd'], params['ridge'], params.get('poly'))
+        elif algo_name == 'SVM' and 'svr' in params:
+            model = builder(params['svr'], params.get('kernel'))
+        else:
+            model = builder(params)
 
         tracemalloc.start()
         try:
@@ -115,6 +145,7 @@ def evaluate_locked_model(algo_name, datasets, builder, params, use_gpu_knn=Fals
 
 # Run full 18-row evaluation for all locked models (SVM, SVD, KNN) and save to tuned_model_evaluation_results.csv
 def run_all_tests(selected_models=('SVM', 'SVD', 'KNN')):
+    set_seed(SEED)
     all_rows = []
     jobs = [
         ('SVM', SVM_DATASETS, build_svm, False),

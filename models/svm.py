@@ -9,6 +9,9 @@ from sklearn.impute import SimpleImputer
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.pipeline import Pipeline
 from sklearn.svm import LinearSVR
+from sklearn.kernel_approximation import Nystroem
+from sklearn.preprocessing import FunctionTransformer, StandardScaler
+from sklearn.pipeline import FeatureUnion, Pipeline
 from preprocessing import load_ratings_preprocessed, load_ratings_scaled
 from utils import get_splits, evaluate, save_results
 
@@ -37,14 +40,27 @@ DATASETS = [
 ]
 
 
-# Build the model: fill missing values first, then LinearSVR (params overrides the baseline)
-def build_model(params=None):
+def _to_float32(X):
+    return np.asarray(X, dtype=np.float32)
+
+
+# Build the model
+def build_model(params=None, kernel_params=None):
     merged = {**BASELINE_PARAMS, **(params or {})}
-    return Pipeline([
-        # users/movies not seen in train have missing stats, so fill them with the mean
+    steps = [
         ('imputer', SimpleImputer(strategy='mean')),
-        ('svr', LinearSVR(**merged)),
-    ])
+    ]
+    if kernel_params is not None:
+        steps.extend([
+            ('scaler', StandardScaler()),
+            ('features', FeatureUnion([
+                ('linear', 'passthrough'),
+                ('rbf', Nystroem(**kernel_params)),
+            ])),
+            ('to_f32', FunctionTransformer(_to_float32)),
+        ])
+    steps.append(('svr', LinearSVR(**merged)))
+    return Pipeline(steps)
 
 
 # Train and test the SVM on both datasets, then save the results
