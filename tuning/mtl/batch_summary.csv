@@ -1,0 +1,7 @@
+batch_size,status,sample_unit,successful_repeats,median_samples_per_second,estimated_train_epoch_seconds,selected
+128,OK,rating_interactions,3,42173.42503134552,18.973251506257164,False
+256,OK,rating_interactions,3,62194.745677669176,12.865508030966954,False
+512,OK,rating_interactions,3,93068.1778933356,8.597643341820472,False
+1024,OK,rating_interactions,3,121443.7095359914,6.588789185189212,True
+2048,OK,rating_interactions,3,106886.34036410497,7.4861483448142785,False
+4096,OK,rating_interactions,3,111566.22528637217,7.1721257750372285,False

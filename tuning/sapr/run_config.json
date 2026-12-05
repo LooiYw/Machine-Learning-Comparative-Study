@@ -1,0 +1,110 @@
+{
+  "created_utc": "2026-11-30T11:42:14.530847+00:00",
+  "contract": {
+    "script_version": 2,
+    "model": "SAPR",
+    "sample_unit": "movies",
+    "data_fingerprint": "bc8de86d311873015e2f1e6dd586ca0d705211ea6cf2b7334290720f21590097",
+    "objective": "val_RMSE",
+    "direction": "minimize",
+    "search_space": {
+      "lr": [
+        0.0001,
+        0.01
+      ],
+      "weight_decay": [
+        1e-07,
+        0.001
+      ],
+      "hidden_dim": [
+        64,
+        128,
+        256
+      ],
+      "first_loss_weight": [
+        0.1,
+        1.0
+      ],
+      "side_loss_weight": [
+        0.01,
+        0.5
+      ],
+      "optimizer": [
+        "Adam",
+        "AdamW",
+        "Adagrad",
+        "RMSProp",
+        "SGD with Momentum"
+      ],
+      "activation": [
+        "ReLU",
+        "LeakyReLU",
+        "PReLU",
+        "GELU",
+        "SiLU",
+        "Mish",
+        "ELU"
+      ]
+    },
+    "baseline": {
+      "lr": 0.001,
+      "weight_decay": 1e-05,
+      "hidden_dim": 128,
+      "first_loss_weight": 0.5,
+      "side_loss_weight": 0.1,
+      "optimizer": "Adam",
+      "activation": "ReLU"
+    },
+    "arguments": {
+      "epochs": 30,
+      "patience": 5,
+      "k": 20,
+      "seed": 42,
+      "batch_sizes": [
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "warmup_steps": 10,
+      "benchmark_steps": 30,
+      "benchmark_repeats": 3,
+      "throughput_tolerance": 0.05,
+      "startup_trials": 10,
+      "pruning_warmup_epochs": 5,
+      "no_pruning": false,
+      "eval_batch_size": 4096,
+      "eval_user_batch_size": 128,
+      "num_threads": null
+    },
+    "device": "cuda",
+    "device_name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "torch_threads": 12,
+    "versions": {
+      "torch": "2.5.1+cu121",
+      "optuna": "5.1.0",
+      "numpy": "2.5.4",
+      "pandas": "3.1.1"
+    }
+  },
+  "data": {
+    "n_users": 6041,
+    "n_items": 3707,
+    "train_rows": 800167,
+    "val_rows_original": 100021,
+    "val_rows_warm": 100013,
+    "val_rows_cold_dropped": 8,
+    "ranking_users": 5760,
+    "val_users_without_positive": 201,
+    "warm_items": 3683,
+    "processed_dir": "C:\\Users\\User\\Desktop\\tarumt\\ML_new\\asm\\data\\processed",
+    "data_path": "C:\\Users\\User\\Desktop\\tarumt\\ML_new\\asm\\data\\processed\\uncleaned_ratings.parquet",
+    "model": "SAPR",
+    "sample_unit": "movies",
+    "training_samples": 3683
+  },
+  "objective": "val_RMSE",
+  "test_used": false
+}
