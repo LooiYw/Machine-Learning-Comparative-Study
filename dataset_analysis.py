@@ -550,10 +550,13 @@ def inspect_dataset(dataframe, file_name):
 # Run everything
 # ----------------------------------------------------------------------
 def main():
-    # ratings = load_ratings_raw()
-    # movies = load_movies()
-    # users = load_users()
+    ratings = load_ratings_raw()
+    movies = load_movies()
+    users = load_users()
 
+    # inspect_dataset(users, "users")
+    # inspect_dataset(movies, "movies")
+    # inspect_dataset(ratings, "ratings")
     # dataset_overview(ratings, movies, users)                                    # A
     # ratings_per_user, ratings_per_movie = data_distribution(ratings)            # B
     # outlier_detection(ratings_per_user, ratings_per_movie)                      # C

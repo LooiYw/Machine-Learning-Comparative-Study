@@ -13,6 +13,7 @@ NON_FEATURE_COLS = ['userId', 'movieId', 'rating', 'split']
 # Path where the final evaluation results are saved
 RESULTS_FILE = os.path.join('results', 'model_evaluation_results.csv')
 TUNING_RESULTS_FILE = os.path.join('results', 'tuned_model_evaluation_results.csv')
+TUNING_RESULTS_FILE = os.path.join('results', 'tuned_model_evaluation_results.csv')
 
 # Separates features (X) and target ratings (y), and retains metadata for ranking metrics
 def get_splits(df):
