@@ -32,16 +32,23 @@ TUNED_KNN_CFG = {
     'leaf_size': 15,
 }
 
+TUNED_SVM_KERNEL = {
+    'kernel': 'rbf',
+    'n_components': 300,
+    'gamma': None,
+    'random_state': 42,
+}
+
 TUNED_SVM_CFG = {
     **svm_mod.BASELINE_PARAMS,
     'loss': 'squared_epsilon_insensitive',
     'dual': False,
-    'C': 0.001,
-    'epsilon': 0.0,
-    'tol': 1e-4,
+    'C': 1.0,
+    'epsilon': 0.1,
+    'tol': 1e-6,
     'fit_intercept': True,
-    'intercept_scaling': 1.0,
-    'max_iter': 10,
+    'intercept_scaling': 0.1,
+    'max_iter': 25,
 }
 
 TUNED_SVD_CFG = {
@@ -190,10 +197,16 @@ def draw_complexity_ax(ax, data, x_label, zoom_slice=None, zoom_title=None):
         y_span = max(y_max - y_min, 0.05)
 
         is_svd = 'SVD' in data['title']
+        is_svm = 'SVM' in data['title']
         ax.set_ylim(y_min - y_span * 0.08, y_max + y_span * (0.52 if is_svd else 0.16))
-        ax.legend(loc='upper left', fontsize=7.6, framealpha=0.92)
+        ax.legend(loc='upper right' if is_svm else 'upper left', fontsize=7.6, framealpha=0.92)
 
-        zoom_rect = [0.46, 0.52, 0.50, 0.42] if is_svd else [0.09, 0.24, 0.52, 0.39]
+        if is_svd:
+            zoom_rect = [0.46, 0.52, 0.50, 0.42]
+        elif is_svm:
+            zoom_rect = [0.44, 0.24, 0.52, 0.37]
+        else:
+            zoom_rect = [0.09, 0.24, 0.52, 0.39]
         axins = ax.inset_axes(zoom_rect)
 
         xz = x[start_i:end_i]
@@ -284,6 +297,8 @@ def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'kn
     knn_xlabel = 'Number of neighbours k (simple -> complex)'
     knn_zoom = (0, 6)
     knn_zoom_title = 'Zoom: k = 150 to 15 (RMSE)'
+    svm_zoom = (1, 7)
+    svm_zoom_title = 'Zoom: C = 1e-4 to 10 (RMSE)'
 
     # 1. SVM
     if 'svm' in selected_models:
@@ -292,13 +307,18 @@ def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'kn
             param_values=[1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0],
             param_labels=['1e-5', '1e-4', '1e-3', '1e-2', '0.1', '1', '10'],
             build_baseline_fn=lambda c: svm_mod.build_model({**svm_mod.BASELINE_PARAMS, 'C': c}),
-            build_tuned_fn=lambda c: svm_mod.build_model({**TUNED_SVM_CFG, 'C': c}),
+            build_tuned_fn=lambda c: svm_mod.build_model({**TUNED_SVM_CFG, 'C': c}, TUNED_SVM_KERNEL),
             X_tr=X_train, y_tr=y_train, X_val=X_val, y_val=y_val,
         )
         _save_model_cache(ds_key, 'svm', svm_data)
-        save_single_complexity_plot(svm_data, svm_xlabel, f'{ds_key}_svm_complexity_comparison.png')
     else:
         svm_data = _load_model_cache(ds_key, 'svm')
+
+    if svm_data is not None:
+        save_single_complexity_plot(
+            svm_data, svm_xlabel, f'{ds_key}_svm_complexity_comparison.png',
+            zoom_slice=svm_zoom, zoom_title=svm_zoom_title,
+        )
 
     # 2. SVD (up to X_train.shape[1] - 1 = 55 with Poly degree=2)
     if 'svd' in selected_models:
@@ -357,7 +377,7 @@ def run_for_dataset(ds_key, ds_title, loader, selected_models=('svm', 'svd', 'kn
     # 4. Combined 1x3 figure (uses cached arrays for models not re-swept)
     if all(d is not None for d in (svm_data, svd_data, knn_data)):
         fig, axes = plt.subplots(1, 3, figsize=(20.0, 5.6))
-        draw_complexity_ax(axes[0], svm_data, svm_xlabel)
+        draw_complexity_ax(axes[0], svm_data, svm_xlabel, zoom_slice=svm_zoom, zoom_title=svm_zoom_title)
         draw_complexity_ax(axes[1], svd_data, svd_xlabel, zoom_slice=svd_zoom, zoom_title=svd_zoom_title)
         draw_complexity_ax(axes[2], knn_data, knn_xlabel, zoom_slice=knn_zoom, zoom_title=knn_zoom_title)
         fig.suptitle(f'Model Complexity Curves ({ds_title}): Baseline (Default) vs Tuned', fontsize=13.5, fontweight='bold')
@@ -383,7 +403,13 @@ def main():
         choices=['svm', 'svd', 'knn'],
         help='Models to sweep (default: all)',
     )
+    parser.add_argument(
+        '--plot-only',
+        action='store_true',
+        help='Redraw plots from cache without re-running sweeps',
+    )
     args = parser.parse_args()
+    selected = () if args.plot_only else args.models
 
     for label, loader in svm_mod.DATASETS:
         upper = label.upper()
@@ -394,7 +420,7 @@ def main():
         else:
             ds_key = label.lower().replace(' ', '_')
             ds_title = label
-        run_for_dataset(ds_key, ds_title, loader, selected_models=args.models)
+        run_for_dataset(ds_key, ds_title, loader, selected_models=selected)
 
 
 if __name__ == '__main__':

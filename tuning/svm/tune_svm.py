@@ -26,6 +26,9 @@ HISTORY_CSV = os.path.join(MODEL_DIR, 'svm_tune_history.csv')
 TRAIN_EVAL_FRAC = 1.0
 VAL_EVAL_FRAC = 1.0
 
+# Scalable non-linear RBF kernel approximation for tuned SVM
+KERNEL_TUNED = {'kernel': 'rbf', 'n_components': 300, 'gamma': None, 'random_state': 42}
+
 # Stage 1: 2D Grid over C and loss
 STAGE1_C = [1e-5, 1e-4, 5e-4, 1e-3, 5e-3, 1e-2, 0.1, 1.0, 10.0]
 STAGE1_LOSS = ['squared_epsilon_insensitive', 'epsilon_insensitive']
@@ -141,7 +144,7 @@ def save_svm_2d_sensitivity(grid_records, label):
     ax.set_ylim(ymin - span * 0.35, ymax + span * 0.28)
     ax.set_xlabel('Regularization Parameter C (log scale)')
     ax.set_ylabel('Validation RMSE (lower is better)')
-    ax.set_title(f'LinearSVR Sensitivity: Loss Function vs C ({label})\nStars indicate optimal C per loss function')
+    ax.set_title(f'SVM (Nystroem RBF + LinearSVR) Sensitivity: Loss vs C ({label})\nStars indicate optimal C per loss function')
     ax.legend(fontsize=8.2, loc='upper right', framealpha=0.92)
     ax.grid(True, linestyle='--', alpha=0.6)
 
@@ -206,7 +209,7 @@ def save_stage2_plot(raw_vals, train_rmses, val_rmses, param_name, label):
     ax.set_ylim(max(0.0, ymin - pad), ymax + pad)
     ax.set_xlabel(param_name)
     ax.set_ylabel('RMSE (lower is better)')
-    ax.set_title(f'LinearSVR: {param_name} Tuning ({label})')
+    ax.set_title(f'SVM (Nystroem RBF + LinearSVR): {param_name} Tuning ({label})')
     ax.legend(loc='best', fontsize=8.5, framealpha=0.92)
     plt.tight_layout()
     plt.savefig(os.path.join(MODEL_DIR, f"svm_{param_name}.png"), dpi=150)
@@ -218,7 +221,7 @@ def save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, labe
     sizes, train_curve, val_curve = [], [], []
     for frac in (0.2, 0.4, 0.6, 0.8, 1.0):
         X_part, y_part, _ = sample_frac(X_train, y_train, None, frac)
-        model = build_model(best_cfg)
+        model = build_model(best_cfg, KERNEL_TUNED)
         model.fit(X_part, y_part)
         X_eval, y_eval, _ = sample_frac(X_part, y_part, None, TRAIN_EVAL_FRAC)
         sizes.append(len(y_part))
@@ -230,7 +233,7 @@ def save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, labe
     ax.plot(sizes, val_curve, label='Validation RMSE', marker='s', linewidth=1.8, color='#DD8452')
     ax.set_xlabel('Training Set Size')
     ax.set_ylabel('RMSE (lower is better)')
-    ax.set_title(f'LinearSVR: Learning Curve ({label})')
+    ax.set_title(f'SVM (Nystroem RBF + LinearSVR): Learning Curve ({label})')
     ax.legend(loc='best', fontsize=8.5, framealpha=0.92)
     ax.grid(True, linestyle='--', alpha=0.6)
     plt.tight_layout()
@@ -247,7 +250,7 @@ def tune_svm():
         if "SCALED" not in label.upper():
             continue
 
-        print(f"\n=== TUNING {label} (2D GRID + SEQUENTIAL REFINEMENT | RMSE-ONLY) ===")
+        print(f"\n=== TUNING {label} (2D GRID + SEQUENTIAL REFINEMENT | NYSTROEM RBF | RMSE-ONLY) ===")
 
         df = loader()
         splits, meta = get_splits(df)
@@ -271,7 +274,7 @@ def tune_svm():
         for loss_fn, c_val in itertools.product(STAGE1_LOSS, STAGE1_C):
             cfg = make_cfg({}, {'loss': loss_fn, 'C': c_val})
             try:
-                model = build_model(cfg)
+                model = build_model(cfg, KERNEL_TUNED)
                 start = time.time()
                 model.fit(X_train, y_train)
                 fit_time = time.time() - start
@@ -281,7 +284,7 @@ def tune_svm():
                 print(f"  [loss={loss_fn:<27} | C={c_val:<7g}] SKIPPED: {e}")
                 continue
 
-            log_tune_history(HISTORY_CSV, 'Stage1', label, train_rmse, val_rmse, fit_time, cfg)
+            log_tune_history(HISTORY_CSV, 'Stage1', label, train_rmse, val_rmse, fit_time, {'kernel': KERNEL_TUNED, 'svr': cfg})
             grid_records.append({
                 'dataset': label,
                 'loss': loss_fn,
@@ -315,7 +318,7 @@ def tune_svm():
             for val in values:
                 cfg = make_cfg(best_cfg, {param_name: val})
                 try:
-                    model = build_model(cfg)
+                    model = build_model(cfg, KERNEL_TUNED)
                     start = time.time()
                     model.fit(X_train, y_train)
                     fit_time = time.time() - start
@@ -325,7 +328,7 @@ def tune_svm():
                     print(f"  [{param_name:<18} | val={str(val):<8}] SKIPPED: {e}")
                     continue
 
-                log_tune_history(HISTORY_CSV, f'Stage2:{param_name}', label, train_rmse, val_rmse, fit_time, cfg)
+                log_tune_history(HISTORY_CSV, f'Stage2:{param_name}', label, train_rmse, val_rmse, fit_time, {'kernel': KERNEL_TUNED, 'svr': cfg})
                 raw_vals.append(val)
                 train_rmses.append(train_rmse)
                 val_rmses.append(val_rmse)
@@ -349,7 +352,7 @@ def tune_svm():
                 print_leaderboard(f"STAGE 2 LEADERBOARD: {param_name} (VALIDATION ONLY)", stage_records, sort_by='val_rmse')
 
         save_learning_curve(best_cfg, X_train, y_train, X_val_tune, y_val_tune, label)
-        print(f"\nBest SVM config (locked): {best_cfg}")
+        print(f"\nBest SVM config (locked): {best_cfg} | kernel={KERNEL_TUNED}")
         print(f"Saved SVM tuning history to '{HISTORY_CSV}'")
         del splits, meta, X_train, y_train, X_val, y_val
         gc.collect()
