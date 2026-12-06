@@ -3,18 +3,17 @@
 ############## 以下所有代码由AI辅助debug (*/ω＼*)
 
 
-DeepMF v6
-
-默认输出：本文件旁 deepmf_tuning/（--output-dir 可更改）
-    history.csv             每个 trial 一行：参数、状态、最佳 val 指标、耗时
-    epoch_history.csv       每个 trial 的逐 epoch 训练/验证记录
-    batch_benchmark.csv     每次 batch size 测速结果
-    batch_summary.csv       吞吐量汇总与选中的固定 batch size
-    best_params.json        最佳完成 trial 的参数、epoch、验证指标、总耗时
-    run_summary.json        本次及累计运行耗时（包括没有完成 trial 的情况）
-    batch_selection.json    固定 batch size 及测速规则
-    run_config.json         数据指纹、搜索空间、运行配置
-    optuna.db               SQLite study，用于 --resume
+SAPR tuning v3
+------------------------------------------------
+history.csv          每个 trial 一行：参数、状态、最佳 val 指标、耗时
+epoch_history.csv    每个 trial 的逐 epoch 训练/验证记录
+batch_benchmark.csv  每次 batch size 测速结果
+batch_summary.csv    吞吐量汇总及选中的 batch size
+best_params.json     最佳完成 trial 的参数、epoch、验证指标、总耗时
+run_summary.json     本次及累计运行耗时
+batch_selection.json 固定 batch size 及选择规则
+run_config.json      数据指纹、搜索空间、运行配置
+optuna.db            可通过 --resume 恢复的 SQLite study
 
 
 Optuna API reference:
@@ -24,6 +23,7 @@ https://optuna.readthedocs.io/en/stable/reference/samplers/generated/optuna.samp
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import gc
 import hashlib
@@ -44,26 +44,35 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
+import SAPR_v7 as base
+from utils import save_tuning_results, track_resources
+
 try:
     import optuna
 except ImportError as exc:
     raise SystemExit('Missing Optuna. Install with: python -m pip install "optuna>=3.0"') from exc
 
 
-SCRIPT_VERSION = 3
+SCRIPT_VERSION = 4
+MODEL_NAME = "SAPR"
+SAMPLE_UNIT = "movies"
 BASE_DIR = Path(__file__).resolve().parent
-BASELINE = {"lr": 1e-3, "weight_decay": 1e-5, "hidden_dim": 128, "latent_dim": 32,
+# Only used to benchmark batch sizes; it is NOT enqueued as trial 0.
+BENCHMARK_PARAMS = {"lr": 1e-3, "weight_decay": 1e-5, "hidden_dim": 128,
+            "first_loss_weight": 0.5, "side_loss_weight": 0.1,
     "optimizer": "Adam", "activation": "ReLU",
 }
 SEARCH_SPACE = {
     "lr": [1e-4, 1e-2],
     "weight_decay": [1e-7, 1e-3],
     "hidden_dim": [64, 128, 256],
-    "latent_dim": [16, 32, 64],
+    "first_loss_weight": [0.1, 1.0],
+    "side_loss_weight": [0.01, 0.5],
     "optimizer": ["Adam", "AdamW", "Adagrad", "RMSProp", "SGD with Momentum"],
     "activation": ["ReLU", "LeakyReLU", "PReLU", "GELU", "SiLU", "Mish", "ELU"],
 }
-STUDY_NAME = "deepmf_tpe_val"
+STUDY_NAME = "sapr_tpe_val"
+USE_FEATURES = False   # SAPR reads movie attributes from its own item tensors
 
 
 def make_activation(name):
@@ -142,163 +151,94 @@ def is_out_of_memory(exc):
     return isinstance(exc, MemoryError) or "out of memory" in str(exc).lower()
 
 
-def read_mapping(path, id_column, index_column, size, unk_index):
-    table = pd.read_csv(path, dtype={id_column: "Int64"})
-    required = {id_column, index_column, "is_unk"}
-    if not required.issubset(table.columns):
-        raise ValueError(f"{path.name}: missing mapping columns")
-    table = table.sort_values(index_column).reset_index(drop=True)
-    if not np.array_equal(table[index_column].to_numpy(), np.arange(size)):
-        raise ValueError(f"{path.name}: indices must be complete and contiguous")
-    unknown = np.arange(size) == unk_index
-    if (not np.array_equal(table.is_unk.to_numpy(), unknown.astype(int))
-            or not np.array_equal(table[id_column].isna().to_numpy(), unknown)):
-        raise ValueError(f"{path.name}: UNK does not match metadata")
-    known = table.loc[~unknown, id_column]
-    if known.duplicated().any() or (known <= 0).any():
-        raise ValueError(f"{path.name}: duplicate or invalid IDs")
-    return table[id_column].to_numpy(dtype=np.int64, na_value=-1)
-
-
-def make_dataset(frame):
-    return TensorDataset(
-        torch.tensor(frame.user_idx.to_numpy(), dtype=torch.long),
-        torch.tensor(frame.item_idx.to_numpy(), dtype=torch.long),
-        torch.tensor(frame.rating.to_numpy(), dtype=torch.float32),
-    )
-
-
 @dataclass
 class TuningData:
-    matrix: torch.Tensor
+    splits: dict          # v7 prepare_data output (tensors on the training device)
+    meta: dict
+    model_info: dict      # v7 info: n_users, n_movies, feature_cols, global_mean, ...
     train: TensorDataset
-    val: TensorDataset
     candidates: np.ndarray
     positives: dict
     seen_positions: dict
     fingerprint: str
     info: dict
+    attr_cols: list
 
 
-def load_train_val(args):
-    """Select only train/val rows; verify that R contains exactly train ratings."""
-    if args.data_path:
-        path = resolve_path(args.data_path)
-        directory = path.parent
-        if args.processed_dir and resolve_path(args.processed_dir) != directory:
-            raise ValueError("--data-path and --processed-dir must refer to the same directory")
-    else:
-        directory = resolve_path(args.processed_dir or "data/processed")
-        path = directory / "uncleaned_ratings.parquet"
-    required = [path, directory / "metadata.json", directory / "R_train.npz",
-                directory / "user_mapping.csv", directory / "item_mapping.csv"]
-    missing = [str(p) for p in required if not p.is_file()]
-    if missing:
-        raise FileNotFoundError("Run your existing preprocessing first. Missing: " + ", ".join(missing))
-    metadata = json.loads((directory / "metadata.json").read_text(encoding="utf-8"))
-    if metadata.get("schema_version") != 2:
-        raise ValueError("Expected preprocessing schema_version=2")
-    n_users, n_items = int(metadata["n_users"]), int(metadata["n_items"])
-    unk_u, unk_i = int(metadata["unk_user_idx"]), int(metadata["unk_item_idx"])
-    if min(n_users, n_items) < 2 or (unk_u, unk_i) != (n_users - 1, n_items - 1):
-        raise ValueError("Invalid catalog dimensions / UNK indices")
-    user_ids = read_mapping(directory / "user_mapping.csv", "userId", "user_idx", n_users, unk_u)
-    item_ids = read_mapping(directory / "item_mapping.csv", "movieId", "item_idx", n_items, unk_i)
-    columns = ["userId", "movieId", "rating", "split", "user_idx", "item_idx"]
-    # Never fall back to loading the full parquet and filtering it afterwards.
-    frame = pd.read_parquet(path, engine="pyarrow", columns=columns,
-                            filters=[("split", "in", ["train", "val"])])
-    if frame.isna().any().any() or set(frame["split"].astype(str)) != {"train", "val"}:
-        raise ValueError("Need non-empty, complete train and val splits")
-    if not frame.rating.between(1, 5).all() or not np.equal(frame.rating, np.floor(frame.rating)).all():
-        raise ValueError("Expected integer MovieLens ratings from 1 to 5")
-    if frame.duplicated(["userId", "movieId"]).any():
-        raise ValueError("Duplicate train/val user-item pairs; potential validation leakage")
-    for column, size in [("user_idx", n_users), ("item_idx", n_items)]:
-        values = frame[column].to_numpy()
-        if not (np.isfinite(values).all() and np.equal(values, np.floor(values)).all()
-                and (values >= 0).all() and (values < size).all()):
-            raise ValueError(f"Invalid {column}")
-        frame[column] = values.astype(np.int64)
-    if (not np.array_equal(user_ids[frame.user_idx], frame.userId.to_numpy())
-            or not np.array_equal(item_ids[frame.item_idx], frame.movieId.to_numpy())):
-        raise ValueError("Mappings do not align with train/val IDs")
-    train = frame.loc[frame["split"] == "train"].copy()
-    val = frame.loc[frame["split"] == "val"].copy()
-    matrix = sparse.load_npz(directory / "R_train.npz").tocsr().astype(np.float32)
-    if (matrix.shape != (n_users, n_items)
-            or list(matrix.shape) != metadata["R_train"]["shape"]
-            or not matrix.has_canonical_format or not np.isfinite(matrix.data).all()):
-        raise ValueError("Invalid R_train shape / sparse format / values")
-    observed = np.asarray(matrix[train.user_idx.to_numpy(), train.item_idx.to_numpy()]).ravel()
-    if matrix.nnz != len(train) or not np.array_equal(observed, train.rating.to_numpy(np.float32)):
-        raise ValueError("R_train must contain exactly train ratings; extra or held-out entries are forbidden")
-    if matrix[unk_u, :].nnz or matrix[:, unk_i].nnz:
-        raise ValueError("UNK row/column must contain no train ratings")
-    warm_users = np.asarray(matrix.getnnz(axis=1)).ravel() > 0
-    warm_items = np.asarray(matrix.getnnz(axis=0)).ravel() > 0
-    keep = warm_users[val.user_idx.to_numpy()] & warm_items[val.item_idx.to_numpy()]
-    total_val = len(val)
-    val = val.loc[keep].reset_index(drop=True)
-    if val.empty:
-        raise ValueError("No warm-start validation interactions")
-    positives = val.loc[val.rating >= 4].groupby("user_idx")["item_idx"].agg(set).to_dict()
-    candidates = np.flatnonzero(warm_items)
+def load_data(loader, args, device):
+    """Same data pipeline as v7. Tuning only learns from train rows and selects on val rows."""
+    df = loader()
+    splits, meta, model_info = base.prepare_data(df, device)
+    del df
+    gc.collect()
+    for name in ("train", "val"):
+        if not len(splits[name]["rating"]):
+            raise ValueError(f"Empty {name} split")
+    train = {k: v.cpu() for k, v in splits["train"].items()}
+    val = {k: v.cpu() for k, v in splits["val"].items()}
+    users, movies = train["user"].numpy(), train["movie"].numpy()
+    n_users, n_items = model_info["n_users"], model_info["n_movies"]
+
+    # Auxiliary full-catalog ranking metrics (history only): warm users / warm movies.
+    matrix = sparse.csr_matrix((np.ones(len(users), dtype=np.float32), (users, movies)),
+                               shape=(n_users, n_items))
+    candidates = np.unique(movies)
     positions = np.full(n_items, -1, dtype=np.int64)
     positions[candidates] = np.arange(len(candidates))
-    seen = {int(u): positions[matrix.getrow(u).indices] for u in positives}
-    # Fingerprint train+val and structural ID mappings only, never test labels/counts.
+    frame = pd.DataFrame({"user": val["user"].numpy(), "movie": val["movie"].numpy(),
+                          "rating": val["rating"].numpy()})
+    liked = frame[(frame.rating >= 4) & frame.user.isin(np.unique(users)) & frame.movie.isin(candidates)]
+    positives = {int(u): set(g) for u, g in liked.groupby("user")["movie"]}
+    seen = {u: positions[matrix.getrow(u).indices] for u in positives}
+    attr_cols = base.item_attribute_columns(model_info["feature_cols"])
+
+    # Fingerprint train/val only; never test labels.
     digest = hashlib.sha256()
-    canonical = frame[columns].copy()
-    canonical["split"] = canonical["split"].astype(str)
-    digest.update(pd.util.hash_pandas_object(canonical, index=False).to_numpy().tobytes())
-    digest.update(user_ids.tobytes())
-    digest.update(item_ids.tobytes())
-    info = {"n_users": n_users, "n_items": n_items, "train_rows": len(train),
-            "val_rows_original": total_val, "val_rows_warm": len(val),
-            "val_rows_cold_dropped": total_val - len(val), "ranking_users": len(positives),
-            "val_users_without_positive": int(val.user_idx.nunique() - len(positives)),
-            "warm_items": len(candidates), "processed_dir": str(directory), "data_path": str(path)}
+    for part in (train, val):
+        for key in ("user", "movie", "features", "rating"):
+            digest.update(part[key].numpy().tobytes())
+    digest.update(json.dumps(model_info["feature_cols"], ensure_ascii=False).encode("utf-8"))
+    info = {"model": MODEL_NAME, "n_users": n_users, "n_items": n_items,
+            "train_rows": len(users), "val_rows": len(frame), "ranking_users": len(positives),
+            "warm_items": len(candidates), "training_samples": len(candidates)}
     print("Data:", json.dumps(info, ensure_ascii=False), flush=True)
-    return TuningData(torch.from_numpy(matrix.toarray()).div_(5.0), make_dataset(train),
-                      make_dataset(val), candidates, positives, seen, digest.hexdigest(), info)
+    # One movie is one autoencoder training sample.
+    train_dataset = TensorDataset(torch.from_numpy(candidates).long())
+    return TuningData(splits, meta, model_info, train_dataset, candidates, positives, seen,
+                      digest.hexdigest(), info, attr_cols)
 
 
-class DeepMF(nn.Module):
-    """Same v6 topology and rating head, with a tunable hidden activation."""
+def rating_metrics(model, data, batch_size):
+    """Val rating metrics through the same predictor path as v7 (all val rows)."""
+    part = data.splits["val"]
+    predictor = base.NCFPredictor(model, part, USE_FEATURES, batch_size=batch_size)
+    pred = torch.from_numpy(predictor.predict(np.arange(len(part["rating"])))).double()
+    truth = part["rating"].cpu().double()
+    if not torch.isfinite(pred).all():
+        raise FloatingPointError("Non-finite validation predictions")
+    return {"RMSE": (pred - truth).square().mean().sqrt().item(),
+            "MAE": (pred - truth).abs().mean().item(),
+            "Accuracy": (torch.floor(pred + 0.5) == truth).double().mean().item(),
+            "BinaryAccuracy": ((pred >= 4) == (truth >= 4)).double().mean().item(),
+            "rating_count": len(truth)}
 
-    def __init__(self, matrix, hidden_dim=128, latent_dim=32, activation="ReLU"):
-        super().__init__()
-        n_users, n_items = matrix.shape
-        self.register_buffer("ratings", matrix)
-        self.user_net = nn.Sequential(nn.Linear(n_items, hidden_dim), make_activation(activation), nn.Linear(hidden_dim, latent_dim))
-        self.item_net = nn.Sequential(nn.Linear(n_users, hidden_dim), make_activation(activation), nn.Linear(hidden_dim, latent_dim))
-        self.user_bias = nn.Embedding(n_users, 1)
-        self.item_bias = nn.Embedding(n_items, 1)
-        nn.init.zeros_(self.user_bias.weight)
-        nn.init.zeros_(self.item_bias.weight)
-        self.global_bias = nn.Parameter(torch.zeros(()))
-        self.scale = math.sqrt(latent_dim)
 
-    def combine(self, uv, iv, u, i):
-        score = (uv * iv).sum(-1) / self.scale
-        score = score + self.user_bias(u).squeeze(-1) + self.item_bias(i).squeeze(-1) + self.global_bias
-        return 1.0 + 4.0 * torch.sigmoid(score)
+def build_model(data, params):
+    """The v7 SAPR, unchanged; only the activations and the loss weights are tuned."""
+    ratings, side = base.build_item_tensors(data.splits, data.model_info, data.attr_cols,
+                                            data.splits["train"]["user"].device)
+    model = base.SAPR(ratings, side, hidden_dim=params["hidden_dim"])
+    model.ae1[1] = make_activation(params["activation"])
+    model.ae2[1] = make_activation(params["activation"])
+    model.first_loss_weight = params["first_loss_weight"]
+    model.side_loss_weight = params["side_loss_weight"]
+    return model
 
-    def forward(self, u, i):
-        uu, ui = torch.unique(u, return_inverse=True)
-        ii, ij = torch.unique(i, return_inverse=True)
-        uv = self.user_net(self.ratings[uu])[ui]
-        iv = self.item_net(self.ratings[:, ii].T)[ij]
-        return self.combine(uv, iv, u, i)
 
-    def make_cache(self):
-        uv = torch.cat([self.user_net(x) for x in self.ratings.split(256)])
-        iv = torch.cat([self.item_net(x) for x in self.ratings.T.split(256)])
-        return uv, iv
-
-    def predict(self, u, i, cache):
-        return self.combine(cache[0][u], cache[1][i], u, i)
+def make_cache(model):
+    """Final ratings for every (movie, user) pair, for full-catalog ranking."""
+    indices = torch.arange(len(model.item_ratings), device=model.item_ratings.device)
+    return torch.cat([model.forward_items(items)[2] for items in indices.split(128)])
 
 
 def make_loader(dataset, batch_size, seed, device, shuffle=False):
@@ -308,12 +248,19 @@ def make_loader(dataset, batch_size, seed, device, shuffle=False):
 
 
 def training_step(model, batch, optimizer, device):
-    u, i, rating = (x.to(device, non_blocking=True) for x in batch)
+    (items,) = batch
+    items = items.to(device, non_blocking=True)
+    truth = model.item_ratings[items] * 5.0
+    observed = truth > 0  # Only observed train ratings are targets; zeros are missing.
     optimizer.zero_grad(set_to_none=True)
-    loss = F.mse_loss(model(u, i), rating)
+    first, attributes, final = model.forward_items(items)
+    rating_loss = F.mse_loss(final[observed], truth[observed])
+    first_loss = F.mse_loss(first[observed], truth[observed])
+    side_loss = F.mse_loss(attributes, model.side[items])
+    loss = rating_loss + model.first_loss_weight * first_loss + model.side_loss_weight * side_loss
     loss.backward()
     optimizer.step()
-    return loss.detach(), len(rating)
+    return loss.detach(), len(items)
 
 
 def train_epoch(model, loader, optimizer, device):
@@ -332,9 +279,9 @@ def benchmark_once(data, batch_size, args, device, repeat):
     model = optimizer = loader = iterator = None
     try:
         seed_everything(args.seed + repeat)
-        model = DeepMF(data.matrix, max(SEARCH_SPACE["hidden_dim"]),
-                       max(SEARCH_SPACE["latent_dim"])).to(device)
-        optimizer = torch.optim.Adam(model.parameters(), lr=BASELINE["lr"], weight_decay=BASELINE["weight_decay"])
+        benchmark_params = {**BENCHMARK_PARAMS, "hidden_dim": max(SEARCH_SPACE["hidden_dim"])}
+        model = build_model(data, benchmark_params).to(device)
+        optimizer = torch.optim.Adam(model.parameters(), lr=BENCHMARK_PARAMS["lr"], weight_decay=BENCHMARK_PARAMS["weight_decay"])
         loader = make_loader(data.train, batch_size, args.seed + repeat, device, shuffle=True)
         iterator = iter(loader)
         model.train()
@@ -364,7 +311,7 @@ def benchmark_once(data, batch_size, args, device, repeat):
         if not math.isfinite(total_loss.item() / count):
             raise FloatingPointError("Non-finite training loss during batch benchmark")
         return {"batch_size": batch_size, "repeat": repeat + 1, "status": "OK",
-                "samples": count, "seconds": elapsed, "samples_per_second": count / elapsed,
+                "samples": count, "sample_unit": SAMPLE_UNIT, "seconds": elapsed, "samples_per_second": count / elapsed,
                 "peak_cuda_MiB": torch.cuda.max_memory_allocated(device) / 1024**2 if device.type == "cuda" else None,
                 "error": ""}
     finally:
@@ -390,18 +337,18 @@ def benchmark_batches(data, args, device, output):
                 if not is_out_of_memory(exc):
                     raise
                 failed.add(batch_size)
-                record = {"batch_size": batch_size, "repeat": repeat + 1, "status": "OOM", "error": str(exc)[:500]}
+                record = {"batch_size": batch_size, "repeat": repeat + 1, "sample_unit": SAMPLE_UNIT, "status": "OOM", "error": str(exc)[:500]}
             records.append(record)
             save_csv(output / "batch_benchmark.csv", records)
             print(f"Benchmark batch={batch_size}, repeat={repeat + 1}: "
-                  f"{record.get('samples_per_second', 0):,.1f} samples/s ({record['status']})", flush=True)
+                  f"{record.get('samples_per_second', 0):,.1f} {SAMPLE_UNIT}/s ({record['status']})", flush=True)
     release_memory(device)
     for batch_size in candidates:
         good = [r for r in records if r["batch_size"] == batch_size and r["status"] == "OK"]
         valid = batch_size not in failed and len(good) == args.benchmark_repeats
         rate = float(np.median([r["samples_per_second"] for r in good])) if valid else None
         summaries.append({"batch_size": batch_size, "status": "OK" if valid else "OOM",
-                          "successful_repeats": len(good), "median_samples_per_second": rate,
+                          "sample_unit": SAMPLE_UNIT, "successful_repeats": len(good), "median_samples_per_second": rate,
                           "estimated_train_epoch_seconds": len(data.train) / rate if rate else None,
                           "selected": False})
     valid = [r for r in summaries if r["status"] == "OK"]
@@ -414,47 +361,31 @@ def benchmark_batches(data, args, device, output):
     for row in summaries:
         row["selected"] = row["batch_size"] == selected
     save_csv(output / "batch_summary.csv", summaries)
-    selection = {"batch_size": selected, "fastest_samples_per_second": fastest,
+    selection = {"batch_size": selected, "sample_unit": SAMPLE_UNIT, "fastest_samples_per_second": fastest,
                  "throughput_cutoff": cutoff, "throughput_tolerance": args.throughput_tolerance,
                  "rule": "smallest batch within tolerance of fastest median training throughput",
                  "benchmark_hidden_dim": max(SEARCH_SPACE["hidden_dim"]),
-                 "benchmark_latent_dim": max(SEARCH_SPACE["latent_dim"])}
+                 "benchmark_first_loss_weight": BENCHMARK_PARAMS["first_loss_weight"],
+                 "benchmark_side_loss_weight": BENCHMARK_PARAMS["side_loss_weight"]}
     save_json(output / "batch_selection.json", selection)
     return selected
 
 
 @torch.no_grad()
 def validate(model, data, args, device):
-    """Full warm catalog validation. No test frame/labels are accepted here."""
+    """Val rating metrics (selection) + full warm-catalog ranking metrics. Test is never read."""
     model.eval()
-    cache = model.make_cache()
-    squared = absolute = correct = binary_correct = count = 0
-    for u, i, truth in make_loader(data.val, args.eval_batch_size, args.seed, device):
-        pred = model.predict(u.to(device), i.to(device), cache).clamp(1, 5).cpu().double()
-        truth = truth.double()
-        if not torch.isfinite(pred).all():
-            raise FloatingPointError("Non-finite validation predictions")
-        squared += (pred - truth).square().sum().item()
-        absolute += (pred - truth).abs().sum().item()
-        correct += (torch.floor(pred + 0.5) == truth).sum().item()
-        binary_correct += ((pred >= 4) == (truth >= 4)).sum().item()
-        count += len(truth)
-    metrics = {"RMSE": math.sqrt(squared / count), "MAE": absolute / count,
-               "Accuracy": correct / count, "BinaryAccuracy": binary_correct / count,
-               "rating_count": count}
+    metrics = rating_metrics(model, data, args.eval_batch_size)
+    cache = make_cache(model)
     candidates = data.candidates
     items = torch.as_tensor(candidates, dtype=torch.long, device=device)
     users = sorted(data.positives)
-    item_vectors = cache[1][items]
-    item_bias = model.item_bias(items).squeeze(-1)
     values = []
     # Evaluate user blocks, still against ALL warm items; this is not sampling.
     for start in range(0, len(users), args.eval_user_batch_size):
         block = users[start:start + args.eval_user_batch_size]
         uu = torch.tensor(block, dtype=torch.long, device=device)
-        logits = cache[0][uu] @ item_vectors.T / model.scale
-        logits = logits + model.user_bias(uu) + item_bias[None, :] + model.global_bias
-        scores = (1.0 + 4.0 * torch.sigmoid(logits)).cpu().numpy()
+        scores = cache[items[:, None], uu[None, :]].T.cpu().numpy()
         if not np.isfinite(scores).all():
             raise FloatingPointError("Non-finite validation ranking scores")
         for index, user in enumerate(block):
@@ -502,7 +433,8 @@ def objective(trial, data, args, device, batch_size, output):
         "hidden_dim": trial.suggest_categorical("hidden_dim", SEARCH_SPACE["hidden_dim"]),
         "optimizer": trial.suggest_categorical("optimizer", SEARCH_SPACE["optimizer"]),
         "activation": trial.suggest_categorical("activation", SEARCH_SPACE["activation"]),
-        "latent_dim": trial.suggest_categorical("latent_dim", SEARCH_SPACE["latent_dim"]),
+        "first_loss_weight": trial.suggest_float("first_loss_weight", *SEARCH_SPACE["first_loss_weight"], log=True),
+        "side_loss_weight": trial.suggest_float("side_loss_weight", *SEARCH_SPACE["side_loss_weight"], log=True),
     }
     trial.set_user_attr("batch_size", batch_size)
     model = optimizer = loader = None
@@ -510,8 +442,7 @@ def objective(trial, data, args, device, batch_size, output):
     epochs_run = 0
     try:
         seed_everything(args.seed)
-        model = DeepMF(data.matrix, params["hidden_dim"], params["latent_dim"],
-                       activation=params["activation"]).to(device)
+        model = build_model(data, params).to(device)
         optimizer = make_optimizer(model, params)
         loader = make_loader(data.train, batch_size, args.seed, device, shuffle=True)
         best_key, best_metrics, best_epoch, stale = None, None, 0, 0
@@ -579,7 +510,7 @@ def objective(trial, data, args, device, batch_size, output):
 def export_results(study, args, batch_size, data, output, timing):
     metric_names = [f"Recall@{args.k}", f"Precision@{args.k}", f"NDCG@{args.k}", f"F1@{args.k}",
                     "RMSE", "MAE", "Accuracy", "BinaryAccuracy", "rating_count", "ranking_users"]
-    columns = ["trial", "state", "objective_value", "batch_size", *BASELINE,
+    columns = ["trial", "state", "objective_value", "batch_size", *BENCHMARK_PARAMS,
                "best_epoch", "epochs_run", *[f"val_{m}" for m in metric_names],
                "train_seconds", "validation_seconds", "duration_seconds", "stop_reason", "error",
                "total_seconds", "total_time"]
@@ -604,30 +535,30 @@ def export_results(study, args, batch_size, data, output, timing):
         return None
     # Minimize validation RMSE; exact ties retain the earlier completed trial.
     best = min(complete, key=lambda t: (*selection_key(t.user_attrs["best_val_metrics"], args.k), t.number))
-    result = {"model": "DeepMF_v6", "best_trial": best.number,
+    result = {"model": "SAPR_v7", "best_trial": best.number,
               "objective": "val_RMSE", "direction": "minimize",
               "selection_rule": "lower validation RMSE, then earlier epoch / trial",
-              "batch_size": batch_size, "best_params": {**best.params, "batch_size": batch_size},
+              "batch_size": batch_size, "sample_unit": SAMPLE_UNIT, "best_params": {**best.params, "batch_size": batch_size},
               "best_epoch": best.user_attrs["best_epoch"], "max_epochs": args.epochs,
               "best_val_metrics": best.user_attrs["best_val_metrics"], "seed": args.seed, "k": args.k,
-              "data_fingerprint": data.fingerprint, "test_used": False, **timing,
-              "note": "Validation-selected parameters only; retrain separately. No model weights or test evaluation saved."}
+              "data_fingerprint": data.fingerprint, "test_used_for_selection": False, **timing,
+              "note": "Validation-selected parameters; retrained and evaluated after tuning. No model weights saved."}
     save_json(output / "best_params.json", result)
     return result
 
 
 def parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="DeepMF batch throughput benchmark + train/val-only Optuna TPE tuning")
-    parser.add_argument("--processed-dir", default=None, help="Default: data/processed beside this script")
-    parser.add_argument("--data-path", default=None, help="Optional parquet path; artifacts must be in the same directory")
-    parser.add_argument("--output-dir", default="deepmf_tuning")
-    parser.add_argument("--n-trials", type=int, default=30, help="Total trial budget including existing trials on resume")
+    parser = argparse.ArgumentParser(description="SAPR batch throughput benchmark + train/val-only Optuna TPE tuning")
+    parser.add_argument("--datasets", nargs="+", choices=["preprocessed", "scaled"],
+                        default=["preprocessed", "scaled"], help="Default: both")
+    parser.add_argument("--output-dir", default="SAPR_tuning_v3")
+    parser.add_argument("--n-trials", type=int, default=30, help="Trial budget per dataset, including existing trials on resume")
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--patience", type=int, default=5, help="Validation early stopping; 0 disables")
-    parser.add_argument("--k", type=int, default=20, help="Same default as DeepMF")
+    parser.add_argument("--k", type=int, default=20, help="Same default as SAPR")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
-    parser.add_argument("--batch-sizes", nargs="+", type=int, default=[128, 256, 512, 1024, 2048, 4096])
+    parser.add_argument("--batch-sizes", nargs="+", type=int, default=[32, 64, 128, 256, 512, 1024])
     parser.add_argument("--warmup-steps", type=int, default=10)
     parser.add_argument("--benchmark-steps", type=int, default=30)
     parser.add_argument("--benchmark-repeats", type=int, default=3)
@@ -638,7 +569,7 @@ def parse_args(argv=None):
     parser.add_argument("--eval-batch-size", type=int, default=4096)
     parser.add_argument("--eval-user-batch-size", type=int, default=128)
     parser.add_argument("--num-threads", type=int, default=None, help="Optional CPU thread count; keep unchanged during resume")
-    parser.add_argument("--timeout", type=float, default=None, help="Seconds for this Optuna session, excluding batch benchmark")
+    parser.add_argument("--timeout", type=float, default=None, help="Seconds per dataset for this Optuna session, excluding batch benchmark")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args(argv)
     positive = [args.n_trials, args.epochs, args.k, args.warmup_steps, args.benchmark_steps,
@@ -659,41 +590,82 @@ def parse_args(argv=None):
     return args
 
 
-def main(argv=None):
+def retrain_and_evaluate(label, data, args, device, batch_size, best):
+    """
+    Retrains the best parameters (same seed, epochs and patience as the trials), then
+    evaluates train / val / test with v7's utils.evaluate_nn pipeline and saves the rows.
+    As in v7, time / memory cover model creation, optimizer, epochs and val RMSE passes.
+    """
+    params = dict(best["best_params"])
+    print(f"\nRetraining {label} with the best parameters of trial {best['best_trial']}", flush=True)
+    seed_everything(args.seed)
+    best_rmse, best_state, best_epoch, stale, epochs_run = float("inf"), None, 0, 0, 0
+    release_memory(device)
+
+    with track_resources(device) as res:
+        model = build_model(data, params).to(device)
+        n_params = sum(p.numel() for p in model.parameters())
+        optimizer = make_optimizer(model, params)
+        loader = make_loader(data.train, batch_size, args.seed, device, shuffle=True)
+        for epoch in range(1, args.epochs + 1):
+            loss = train_epoch(model, loader, optimizer, device)
+            rmse = rating_metrics(model, data, args.eval_batch_size)["RMSE"]
+            epochs_run = epoch
+            print(f"Epoch {epoch:02d} | loss {loss:.4f} | val RMSE {rmse:.4f}", flush=True)
+            if rmse < best_rmse:
+                best_rmse, best_epoch, stale = rmse, epoch, 0
+                best_state = copy.deepcopy(model.state_dict())
+            else:
+                stale += 1
+                if args.patience and stale >= args.patience:
+                    break
+
+    model.load_state_dict(best_state)
+    print(f"Best epoch: {best_epoch} (val RMSE {best_rmse:.4f})")
+    print(f"Training cost: {res['time_s']:.1f}s | {res['mem_mb']:.1f} MB peak extra memory")
+
+    stats = {"train_time_s": res["time_s"], "train_mem_mb": res["mem_mb"]}
+    rows = base.evaluate_all_splits(
+        label, lambda s: base.NCFPredictor(model, data.splits[s], USE_FEATURES),
+        data.splits, data.meta, stats)
+    save_tuning_results(rows, {**params, "best_trial": best["best_trial"], "best_epoch": best_epoch,
+                               "epochs_run": epochs_run, "max_epochs": args.epochs,
+                               "patience": args.patience, "seed": args.seed,
+                               "n_parameters": n_params, "use_side_features": True,
+                               "n_item_attributes": len(data.attr_cols)})
+    del model, optimizer, loader, best_state
+    release_memory(device)
+    return rows
+
+
+def tune_dataset(label, loader, args, device, output):
+    """Tune one dataset, then retrain / evaluate its best parameters."""
     run_started = time.perf_counter()
-    args = parse_args(argv)
-    if args.num_threads is not None:
-        torch.set_num_threads(args.num_threads)
-    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
-    print(f"Device: {device}; objective: minimize val RMSE; test set is not used.", flush=True)
-    output = resolve_path(args.output_dir)
-    if output.exists() and any(output.iterdir()) and not args.resume:
-        raise FileExistsError(f"{output} is not empty. Use --resume or a different --output-dir.")
-    if args.resume and not (output / "run_config.json").is_file():
-        raise FileNotFoundError("--resume requires an existing run_config.json")
-    data = load_train_val(args)
+    resume = args.resume and (output / "run_config.json").is_file()
+    data = load_data(loader, args, device)
     output.mkdir(parents=True, exist_ok=True)
     # Do not mix studies with different data, metrics, search spaces or budgets per trial.
-    variable = {"n_trials", "timeout", "resume", "output_dir", "processed_dir", "data_path", "device"}
-    contract = {"script_version": SCRIPT_VERSION, "data_fingerprint": data.fingerprint,
+    variable = {"n_trials", "timeout", "resume", "output_dir", "datasets", "device"}
+    contract = {"script_version": SCRIPT_VERSION, "dataset": label, "model": MODEL_NAME, "sample_unit": SAMPLE_UNIT,
+                "data_fingerprint": data.fingerprint,
                 "objective": "val_RMSE", "direction": "minimize",
-                "search_space": SEARCH_SPACE, "baseline": BASELINE,
+                "search_space": SEARCH_SPACE, "benchmark_params": BENCHMARK_PARAMS,
                 "arguments": {k: v for k, v in vars(args).items() if k not in variable},
                 "device": str(device), "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
                 "torch_threads": torch.get_num_threads(),
                 "versions": {"torch": str(torch.__version__), "optuna": optuna.__version__,
                              "numpy": np.__version__, "pandas": pd.__version__}}
     config_path = output / "run_config.json"
-    if args.resume:
+    if resume:
         saved = json.loads(config_path.read_text(encoding="utf-8"))
         if saved["contract"] != contract:
             raise ValueError("Data/config/environment differs from the saved run. Reuse original settings or choose a new output directory.")
     else:
         save_json(config_path, {"created_utc": datetime.now(timezone.utc).isoformat(), "contract": contract,
-                                "data": data.info, "objective": "val_RMSE", "test_used": False})
+                                "data": data.info, "objective": "val_RMSE", "test_used_for_selection": False})
     summary_path = output / "run_summary.json"
     previous_seconds = (float(json.loads(summary_path.read_text(encoding="utf-8"))["total_seconds"])
-                        if args.resume and summary_path.is_file() else 0.0)
+                        if resume and summary_path.is_file() else 0.0)
 
     def elapsed_timing():
         session_seconds = time.perf_counter() - run_started
@@ -717,15 +689,13 @@ def main(argv=None):
                                           n_warmup_steps=args.pruning_warmup_epochs, interval_steps=1))
     storage = "sqlite:///" + (output / "optuna.db").as_posix()
     study = optuna.create_study(study_name=STUDY_NAME, direction="minimize", sampler=sampler,
-                                pruner=pruner, storage=storage, load_if_exists=args.resume)
+                                pruner=pruner, storage=storage, load_if_exists=resume)
     if study.direction != optuna.study.StudyDirection.MINIMIZE:
         raise ValueError("This study uses a different objective direction; use a new --output-dir for RMSE tuning")
     for trial in study.get_trials(deepcopy=False):
         if trial.state == optuna.trial.TrialState.RUNNING:
             # Only use --resume after the previous process has stopped.
             study.tell(trial.number, state=optuna.trial.TrialState.FAIL)
-    if not study.get_trials(deepcopy=False):
-        study.enqueue_trial(BASELINE)
     finished = sum(t.state.is_finished() for t in study.get_trials(deepcopy=False))
     remaining = max(0, args.n_trials - finished)
     interrupted = False
@@ -742,16 +712,46 @@ def main(argv=None):
         timing = elapsed_timing()
         best = export_results(study, args, batch_size, data, output, timing)
         print(f"Total elapsed time: {timing['total_time']} ({timing['total_seconds']:.2f}s)", flush=True)
-    if best is not None:
-        print("Best parameters:", json.dumps(best["best_params"], indent=2), flush=True)
-        print(f"Best trial: {best['best_trial']}; epoch: {best['best_epoch']}; "
-              f"val RMSE: {best['best_val_metrics']['RMSE']:.6f}")
-    elif not interrupted:
+    if interrupted:
+        raise SystemExit("Stopped by user. Run again with --resume to continue.")
+    if best is None:
         raise RuntimeError(f"No trial completed successfully. Inspect {output / 'history.csv'}")
+    print("Best parameters:", json.dumps(best["best_params"], indent=2), flush=True)
+    print(f"Best trial: {best['best_trial']}; epoch: {best['best_epoch']}; "
+          f"val RMSE: {best['best_val_metrics']['RMSE']:.6f}")
     print(f"History: {output / 'history.csv'}")
-    if best is not None:
-        print(f"Best parameters: {output / 'best_params.json'}")
-    return best
+    print(f"Best parameters: {output / 'best_params.json'}")
+    return retrain_and_evaluate(label, data, args, device, batch_size, best)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    if args.num_threads is not None:
+        torch.set_num_threads(args.num_threads)
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device)
+    print(f"Device: {device}; objective: minimize val RMSE; test set is only used after tuning.", flush=True)
+    root = resolve_path(args.output_dir)
+    selected = [(label, loader) for label, loader in base.DATASETS
+                if label.split("_", 1)[1].lower() in args.datasets]
+    outputs = {label: root / label.split("_", 1)[1].lower() for label, _ in selected}
+    # Check every dataset folder before spending hours on the first one.
+    for output in outputs.values():
+        if output.exists() and any(output.iterdir()):
+            if not args.resume:
+                raise FileExistsError(f"{output} is not empty. Use --resume or a different --output-dir.")
+            if not (output / "run_config.json").is_file():
+                raise FileNotFoundError(f"--resume requires {output / 'run_config.json'}")
+
+    results = {}
+    for label, loader in selected:
+        dataset = label.split("_", 1)[1].lower()
+        print(f"\n{'=' * 60}\n=== TUNING: {label} ===\n{'=' * 60}", flush=True)
+        results[dataset] = tune_dataset(label, loader, args, device, outputs[label])
+        release_memory(device)
+
+    print("\nResults appended to results/tuned_model_evaluation_results.csv")
+    base.print_results(results)
+    return results
 
 
 if __name__ == "__main__":

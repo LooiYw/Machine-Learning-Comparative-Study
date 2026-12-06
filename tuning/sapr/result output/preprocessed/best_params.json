@@ -1,0 +1,41 @@
+{
+  "model": "SAPR_v7",
+  "best_trial": 27,
+  "objective": "val_RMSE",
+  "direction": "minimize",
+  "selection_rule": "lower validation RMSE, then earlier epoch / trial",
+  "batch_size": 1024,
+  "sample_unit": "movies",
+  "best_params": {
+    "lr": 0.00032930839285676583,
+    "weight_decay": 3.9321585716735214e-07,
+    "hidden_dim": 256,
+    "optimizer": "AdamW",
+    "activation": "ELU",
+    "first_loss_weight": 0.13861204959138743,
+    "side_loss_weight": 0.01814635566054518,
+    "batch_size": 1024
+  },
+  "best_epoch": 29,
+  "max_epochs": 30,
+  "best_val_metrics": {
+    "RMSE": 0.9849618179068556,
+    "MAE": 0.7832981427485948,
+    "Accuracy": 0.38809849931514384,
+    "BinaryAccuracy": 0.5822077363753612,
+    "rating_count": 100021,
+    "Precision@20": 0.061657986111112825,
+    "Recall@20": 0.13660033199400015,
+    "NDCG@20": 0.11133036679429281,
+    "F1@20": 0.07052410332330052,
+    "ranking_users": 5760
+  },
+  "seed": 42,
+  "k": 20,
+  "data_fingerprint": "c082a6f64a2e3ba89bc7f12a9e9ebfa4ce7f609202eacbc22b8a35d092244aac",
+  "test_used_for_selection": false,
+  "session_seconds": 721.9806280000048,
+  "total_seconds": 721.9806280000048,
+  "total_time": "00:12:01",
+  "note": "Validation-selected parameters; retrained and evaluated after tuning. No model weights saved."
+}

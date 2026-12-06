@@ -1,0 +1,39 @@
+{
+  "model": "DeepMF_v7",
+  "best_trial": 26,
+  "objective": "val_RMSE",
+  "direction": "minimize",
+  "selection_rule": "lower validation RMSE, then earlier epoch / trial",
+  "batch_size": 1024,
+  "best_params": {
+    "lr": 0.00015194307007087966,
+    "weight_decay": 7.527159645499847e-05,
+    "hidden_dim": 256,
+    "optimizer": "Adam",
+    "activation": "ReLU",
+    "latent_dim": 64,
+    "batch_size": 1024
+  },
+  "best_epoch": 11,
+  "max_epochs": 30,
+  "best_val_metrics": {
+    "RMSE": 0.845224195949028,
+    "MAE": 0.664235621366271,
+    "Accuracy": 0.46299277151798124,
+    "BinaryAccuracy": 0.6675598124393878,
+    "rating_count": 100021,
+    "Precision@20": 0.05770833333333489,
+    "Recall@20": 0.12592556925204273,
+    "NDCG@20": 0.10839693259490725,
+    "F1@20": 0.06616051667794827,
+    "ranking_users": 5760
+  },
+  "seed": 42,
+  "k": 20,
+  "data_fingerprint": "66306e5efe482db2c788772b5dc6d658bef13987614254ab6e381ec59b1e3e85",
+  "test_used_for_selection": false,
+  "session_seconds": 3652.199006499999,
+  "total_seconds": 3652.199006499999,
+  "total_time": "01:00:52",
+  "note": "Validation-selected parameters; retrained and evaluated after tuning. No model weights saved."
+}

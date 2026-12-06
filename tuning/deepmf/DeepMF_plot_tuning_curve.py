@@ -1,8 +1,5 @@
 # -*- coding: utf-8 -*-
-"""
-注意：
-请把119行代码的 "default= " file path 改成自己本身存放该模型 epoch_history.csv 的path。
-"""
+
 
 from __future__ import annotations
 
@@ -14,19 +11,12 @@ import numpy as np
 import pandas as pd
 
 BASE_DIR = Path(__file__).resolve().parent
+MODEL = "DeepMF"
+DEFAULT_DIR = "deepmf_tuning"
 
 
-def plot_default_vs_tuned(output, best, show=True):
-    """Plot per-epoch train/val RMSE of Default (baseline) vs the best Tuned trial.
-
-    Data comes from <output>/epoch_history.csv, which objective() already writes:
-      Default = trial 0, i.e. the BASELINE params that main() enqueues as the first trial.
-      Tuned   = best["best_trial"], the trial selected by lowest validation RMSE.
-    Train RMSE = sqrt(train_loss). train_loss is the epoch-averaged training MSE (train mode,
-    unclamped) while val RMSE is eval mode on predictions clamped to [1, 5], so the two curves
-    are close but not computed identically.
-    Plotting problems are reported but never raised, so they cannot hide the tuning results.
-    """
+def plot_tuned(output, best, dataset, show=True):
+    """Per-epoch curves of the best tuned trial. Plotting problems are reported but never raised."""
     try:
         import matplotlib.pyplot as plt
         from matplotlib.ticker import MaxNLocator
@@ -52,19 +42,13 @@ def plot_default_vs_tuned(output, best, show=True):
                     "stopped": int(rows["epoch"].iloc[-1])}
 
         tuned_trial = int(best["best_trial"])
-        default, tuned = curve(0), curve(tuned_trial)
-        if default is None or tuned is None:
-            print("Skip plot: epoch_history.csv has no rows for trial 0 (Default) or the best trial.", flush=True)
+        tuned = curve(tuned_trial)
+        if tuned is None:
+            print(f"Skip plot: epoch_history.csv has no rows for trial {tuned_trial}.", flush=True)
             return None
-        if tuned_trial == 0:
-            print("Note: the baseline itself is the best trial, so Default and Tuned curves coincide.", flush=True)
 
-        styles = [
-            ("Baseline", default, {"train": "#7fb2dc", "val": "#f5a05a", "ls": "--", "lw": 1.6,
-                                  "mark": "#e8483a", "vline_ls": ":"}),
-            ("Tuned", tuned, {"train": "#1b5aa0", "val": "#d4500f", "ls": "-", "lw": 2.4,
-                              "mark": "#2ca02c", "vline_ls": "-."}),
-        ]
+        styles = [("Tuned", tuned, {"train": "#1b5aa0", "val": "#d4500f", "ls": "-", "lw": 2.4,
+                                    "mark": "#2ca02c", "vline_ls": "-."})]
         fig, ax = plt.subplots(figsize=(8.5, 5.4))
         for name, c, s in styles:
             ax.plot(c["epoch"], c["train"], s["ls"], color=s["train"], lw=s["lw"], label=f"{name} Train")
@@ -76,23 +60,20 @@ def plot_default_vs_tuned(output, best, show=True):
             idx = int(np.where(c["epoch"] == c["best_epoch"])[0][0])
             ax.scatter([c["best_epoch"]] * 2, [c["train"][idx], c["val"][idx]], s=45,
                        color=[s["train"], s["val"]], edgecolors="black", zorder=6)
-            # Earlier best epoch gets its labels on the left so Default/Tuned labels do not overlap.
-            left = c["best_epoch"] < (tuned if c is default else default)["best_epoch"] or \
-                   (c["best_epoch"] == (tuned if c is default else default)["best_epoch"] and c is tuned)
-            dx, ha = (-6, "right") if left else (6, "left")
+            dx, ha = 6, "left"
             for key, dy, va in (("val", 10, "bottom"), ("train", -10, "top")):
                 ax.annotate(f"{c[key][idx]:.4f}", (c["best_epoch"], c[key][idx]), xytext=(dx, dy),
                             textcoords="offset points", ha=ha, va=va, fontsize=8, fontweight="bold",
                             color=s[key], bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": s[key]})
-        ax.set_title("DeepMF: Baseline vs Tuned - Complexity Comparison", fontsize=11, fontweight="bold")
-        ax.set_xlabel("Training epochs (simple -> complex)")
+        ax.set_title(f"{MODEL} ({dataset}): Tuned trial {tuned_trial}", fontsize=11, fontweight="bold")
+        ax.set_xlabel("Training epochs")
         ax.set_ylabel("RMSE")
         ax.set_xlim(left=0)
         ax.xaxis.set_major_locator(MaxNLocator(integer=True))
         ax.grid(True, ls="--", alpha=0.4)
         ax.legend(fontsize=8, loc="best", framealpha=0.9)
         fig.tight_layout()
-        figure_path = Path(output) / "baseline_vs_tuned_curve.png"
+        figure_path = Path(output) / f"{MODEL}_{dataset}_tuned_curve.png"
         fig.savefig(figure_path, dpi=150)
         print(f"Curve figure: {figure_path}", flush=True)
         if show:
@@ -116,17 +97,29 @@ def find_best_trial(output):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Plot Default vs Tuned RMSE curves from DeepMF tuning output")
-    parser.add_argument("--output-dir", default=r"C:\Users\User\Desktop\tarumt\ML_new\asm\deepmf_tuning", help="Same value as used for DeepMF_tuning_v2.py")
-    parser.add_argument("--trial", type=int, default=None, help="Override the Tuned trial number")
+    parser = argparse.ArgumentParser(description=f"Plot the best tuned trial from {MODEL} tuning v3 output")
+    parser.add_argument("--output-dir", default=DEFAULT_DIR, help=f"Same value as used for {MODEL}_tuning_v3.py")
+    parser.add_argument("--datasets", nargs="+", choices=["preprocessed", "scaled"],
+                        default=["preprocessed", "scaled"], help="Default: both")
+    parser.add_argument("--trial", type=int, default=None,
+                        help="Override the trial number (use with a single --datasets value)")
     parser.add_argument("--no-show", action="store_true", help="Save the png only")
     args = parser.parse_args(argv)
+    if args.trial is not None and len(args.datasets) != 1:
+        parser.error("--trial needs exactly one --datasets value")
     path = Path(args.output_dir).expanduser()
-    output = (path if path.is_absolute() else BASE_DIR / path).resolve()
-    if not (output / "epoch_history.csv").is_file():
-        raise SystemExit(f"epoch_history.csv not found in {output}")
-    best = {"best_trial": args.trial} if args.trial is not None else find_best_trial(output)
-    plot_default_vs_tuned(output, best, show=not args.no_show)
+    root = (path if path.is_absolute() else BASE_DIR / path).resolve()
+    found = False
+    for dataset in args.datasets:
+        output = root / dataset
+        if not (output / "epoch_history.csv").is_file():
+            print(f"Skip {dataset}: epoch_history.csv not found in {output}", flush=True)
+            continue
+        found = True
+        best = {"best_trial": args.trial} if args.trial is not None else find_best_trial(output)
+        plot_tuned(output, best, dataset, show=not args.no_show)
+    if not found:
+        raise SystemExit(f"No epoch_history.csv found under {root}")
 
 
 if __name__ == "__main__":

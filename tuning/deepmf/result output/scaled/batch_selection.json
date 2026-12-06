@@ -1,0 +1,9 @@
+{
+  "batch_size": 1024,
+  "fastest_samples_per_second": 123043.10594238092,
+  "throughput_cutoff": 116890.95064526187,
+  "throughput_tolerance": 0.05,
+  "rule": "smallest batch within tolerance of fastest median training throughput",
+  "benchmark_hidden_dim": 256,
+  "benchmark_latent_dim": 64
+}

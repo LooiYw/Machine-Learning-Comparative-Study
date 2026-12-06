@@ -885,6 +885,6 @@ def generate_plots_from_csv(
 
 
 if __name__ == "__main__":
-    # main()
+     main()
     # Uncomment below to generate plots manually from CSV after training:
-    generate_plots_from_csv()
+    #generate_plots_from_csv()

@@ -1,0 +1,105 @@
+{
+  "created_utc": "2026-12-05T16:33:00.454635+00:00",
+  "contract": {
+    "script_version": 4,
+    "dataset": "SAPR_SCALED",
+    "model": "SAPR",
+    "sample_unit": "movies",
+    "data_fingerprint": "51bdd131b11fcfef58ae06a29290fb4bd1f9ea296303255f9705bfb1e0c5fe1c",
+    "objective": "val_RMSE",
+    "direction": "minimize",
+    "search_space": {
+      "lr": [
+        0.0001,
+        0.01
+      ],
+      "weight_decay": [
+        1e-07,
+        0.001
+      ],
+      "hidden_dim": [
+        64,
+        128,
+        256
+      ],
+      "first_loss_weight": [
+        0.1,
+        1.0
+      ],
+      "side_loss_weight": [
+        0.01,
+        0.5
+      ],
+      "optimizer": [
+        "Adam",
+        "AdamW",
+        "Adagrad",
+        "RMSProp",
+        "SGD with Momentum"
+      ],
+      "activation": [
+        "ReLU",
+        "LeakyReLU",
+        "PReLU",
+        "GELU",
+        "SiLU",
+        "Mish",
+        "ELU"
+      ]
+    },
+    "benchmark_params": {
+      "lr": 0.001,
+      "weight_decay": 1e-05,
+      "hidden_dim": 128,
+      "first_loss_weight": 0.5,
+      "side_loss_weight": 0.1,
+      "optimizer": "Adam",
+      "activation": "ReLU"
+    },
+    "arguments": {
+      "epochs": 30,
+      "patience": 5,
+      "k": 20,
+      "seed": 42,
+      "batch_sizes": [
+        32,
+        64,
+        128,
+        256,
+        512,
+        1024
+      ],
+      "warmup_steps": 10,
+      "benchmark_steps": 30,
+      "benchmark_repeats": 3,
+      "throughput_tolerance": 0.05,
+      "startup_trials": 10,
+      "pruning_warmup_epochs": 5,
+      "no_pruning": false,
+      "eval_batch_size": 4096,
+      "eval_user_batch_size": 128,
+      "num_threads": null
+    },
+    "device": "cuda",
+    "device_name": "NVIDIA GeForce RTX 3050 Laptop GPU",
+    "torch_threads": 12,
+    "versions": {
+      "torch": "2.5.1+cu121",
+      "optuna": "5.1.0",
+      "numpy": "2.5.4",
+      "pandas": "3.1.1"
+    }
+  },
+  "data": {
+    "model": "SAPR",
+    "n_users": 6040,
+    "n_items": 3706,
+    "train_rows": 800167,
+    "val_rows": 100021,
+    "ranking_users": 5760,
+    "warm_items": 3683,
+    "training_samples": 3683
+  },
+  "objective": "val_RMSE",
+  "test_used_for_selection": false
+}

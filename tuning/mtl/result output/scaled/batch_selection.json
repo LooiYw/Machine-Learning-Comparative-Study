@@ -1,0 +1,11 @@
+{
+  "batch_size": 512,
+  "sample_unit": "rating_interactions",
+  "fastest_samples_per_second": 83333.60460186352,
+  "throughput_cutoff": 79166.92437177035,
+  "throughput_tolerance": 0.05,
+  "rule": "smallest batch within tolerance of fastest median training throughput",
+  "benchmark_hidden_dim": 256,
+  "benchmark_latent_dim": 64,
+  "benchmark_like_loss_weight": 0.5
+}

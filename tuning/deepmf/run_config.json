@@ -1,8 +1,10 @@
 {
-  "created_utc": "2026-12-02T10:20:43.349918+00:00",
+  "created_utc": "2026-12-05T08:38:44.778451+00:00",
   "contract": {
-    "script_version": 3,
-    "data_fingerprint": "5d9d6807c482096a4af4e75f084c41426d1bbaaf464fabf0bbfa86286234336f",
+    "script_version": 4,
+    "dataset": "DEEPMF_PREPROCESSED",
+    "model": "DeepMF",
+    "data_fingerprint": "66306e5efe482db2c788772b5dc6d658bef13987614254ab6e381ec59b1e3e85",
     "objective": "val_RMSE",
     "direction": "minimize",
     "search_space": {
@@ -41,7 +43,7 @@
         "ELU"
       ]
     },
-    "baseline": {
+    "benchmark_params": {
       "lr": 0.001,
       "weight_decay": 1e-05,
       "hidden_dim": 128,
@@ -84,18 +86,15 @@
     }
   },
   "data": {
-    "n_users": 6041,
-    "n_items": 3707,
+    "model": "DeepMF",
+    "n_users": 6040,
+    "n_items": 3706,
     "train_rows": 800167,
-    "val_rows_original": 100021,
-    "val_rows_warm": 100013,
-    "val_rows_cold_dropped": 8,
+    "val_rows": 100021,
     "ranking_users": 5760,
-    "val_users_without_positive": 201,
     "warm_items": 3683,
-    "processed_dir": "C:\\Users\\User\\Desktop\\tarumt\\ML_new\\asm\\data\\processed",
-    "data_path": "C:\\Users\\User\\Desktop\\tarumt\\ML_new\\asm\\data\\processed\\uncleaned_ratings.parquet"
+    "training_samples": 800167
   },
   "objective": "val_RMSE",
-  "test_used": false
+  "test_used_for_selection": false
 }

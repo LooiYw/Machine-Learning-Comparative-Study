@@ -1,0 +1,11 @@
+{
+  "batch_size": 1024,
+  "sample_unit": "movies",
+  "fastest_samples_per_second": 44605.45098912556,
+  "throughput_cutoff": 42375.17843966928,
+  "throughput_tolerance": 0.05,
+  "rule": "smallest batch within tolerance of fastest median training throughput",
+  "benchmark_hidden_dim": 256,
+  "benchmark_first_loss_weight": 0.5,
+  "benchmark_side_loss_weight": 0.1
+}

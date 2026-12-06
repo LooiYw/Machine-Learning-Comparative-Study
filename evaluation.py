@@ -9,6 +9,7 @@ import pandas as pd
 # Set to True if you want plot windows to pop up (figures are always saved)
 SHOW_PLOTS = False
 OUTPUT_DIR = "images"
+BASELINE_RESULTS_FILE = os.path.join("results", "model_evaluation_results.csv")
 RESULTS_FILE = os.path.join("results", "tuned_model_evaluation_results.csv")
 
 if not SHOW_PLOTS:
@@ -87,23 +88,23 @@ MODEL_BASE_COLORS = {
 }
 
 
-def _load_model_results(split="test", group=None):
+def _load_model_results(split="test", group=None, filepath=RESULTS_FILE):
     """Loads the tuned results CSV and returns one row per model for the given split
     (and dataset group, if given).
 
     Appending on every run keeps prior rows, so if a model appears more than once
     only its most recent row is kept.
     """
-    if not os.path.exists(RESULTS_FILE):
-        print(f"{RESULTS_FILE} not found - run the tuned model scripts first.")
+    if not os.path.exists(filepath):
+        print(f"{filepath} not found - run the tuned model scripts first.")
         return None
 
-    df = pd.read_csv(RESULTS_FILE)
+    df = pd.read_csv(filepath)
     df = df[df["Split"] == split]
     if group is not None:
         df = df[DATASET_GROUPS[group](df["Dataset"].astype(str))]
     if df.empty:
-        print(f"No '{split}' rows found for the {group} group in {RESULTS_FILE}.")
+        print(f"No '{split}' rows found for the {group} group in {filepath}.")
         return None
 
     df = df.drop_duplicates(subset=["Algorithm", "Dataset"], keep="last").copy()
@@ -125,19 +126,24 @@ def _darken_and_mute(color, darken_factor=0.78, desaturate_factor=0.78):
 
 
 def _get_colors(models):
-    """Returns model-specific colors matching the reference chart with reduced brightness."""
+    """Returns bright tab20 colors matching the reference chart for both (base) and (tuned)."""
     lookup = {k.upper(): v for k, v in MODEL_BASE_COLORS.items()}
     fallback_idx = len(MODEL_BASE_COLORS)
+    assigned_bases = {}
 
     colors = []
     for model in models:
-        key = model.replace("\n", " ").strip().upper()
+        clean_model = model.replace("(base)", "").replace("(tuned)", "")
+        key = clean_model.replace("\n", " ").strip().upper()
         if key in lookup:
             base = lookup[key]
         else:
-            base = _TAB20(fallback_idx % 20)
-            fallback_idx += 1
-        colors.append(_darken_and_mute(base, darken_factor=0.78, desaturate_factor=0.78))
+            if key not in assigned_bases:
+                assigned_bases[key] = _TAB20(fallback_idx % 20)
+                fallback_idx += 1
+            base = assigned_bases[key]
+
+        colors.append(mcolors.to_rgba(base))
 
     return colors
 
@@ -178,8 +184,9 @@ def _plot_performance(df, models, metric_names, title, group, split, filename):
             width,
             label=model.replace("\n", " "),
             color=colors[i],
-            edgecolor="#2A2E35",
+            edgecolor="black",
             linewidth=0.8,
+            hatch="///" if model.endswith("(tuned)") else None,
         )
         _label_bars(ax, bars)
     ax.axhline(0, color="#2A2E35", linewidth=0.8)
@@ -216,9 +223,12 @@ def _plot_cost(models, cost, group):
             y,
             np.nan_to_num(vals),
             color=colors,
-            edgecolor="#2A2E35",
+            edgecolor="black",
             linewidth=0.8,
         )
+        for model_name, bar in zip(models, bars):
+            if model_name.endswith("(tuned)"):
+                bar.set_hatch("///")
         for yi, v, bar in zip(y, vals, bars):
             if np.isnan(v):
                 ax.annotate(
@@ -254,19 +264,52 @@ def _plot_cost(models, cost, group):
 
 def _plot_group(group):
     """Draws the performance and cost plots for one dataset group."""
-    df = _load_model_results("test", group)          # performance, predict time/memory
-    train_df = _load_model_results("train", group)   # training time
-    if df is None:
+    base_df = _load_model_results("test", group, filepath=BASELINE_RESULTS_FILE)
+    tuned_df = _load_model_results("test", group, filepath=RESULTS_FILE)
+    base_train_df = _load_model_results("train", group, filepath=BASELINE_RESULTS_FILE)
+    tuned_train_df = _load_model_results("train", group, filepath=RESULTS_FILE)
+
+    if base_df is None and tuned_df is None:
         return
 
-    models = df.index.tolist()
+    base_models = base_df.index.tolist() if base_df is not None else []
+    tuned_models = tuned_df.index.tolist() if tuned_df is not None else []
+    ordered_algos = list(dict.fromkeys(base_models + tuned_models))
+
+    rows = []
+    train_times = {}
+    models = []
+
+    for algo in ordered_algos:
+        if base_df is not None and algo in base_df.index:
+            m_base = f"{algo}(base)"
+            models.append(m_base)
+            row = base_df.loc[algo].copy()
+            row.name = m_base
+            rows.append(row)
+            train_times[m_base] = (
+                base_train_df.loc[algo, "Training Time (s)"]
+                if base_train_df is not None and algo in base_train_df.index
+                else np.nan
+            )
+
+        if tuned_df is not None and algo in tuned_df.index:
+            m_tuned = f"{algo}(tuned)"
+            models.append(m_tuned)
+            row = tuned_df.loc[algo].copy()
+            row.name = m_tuned
+            rows.append(row)
+            train_times[m_tuned] = (
+                tuned_train_df.loc[algo, "Training Time (s)"]
+                if tuned_train_df is not None and algo in tuned_train_df.index
+                else np.nan
+            )
+
+    df = pd.DataFrame(rows)
     split = "test"
 
     # Training time comes from the train rows only.
-    if train_df is None:
-        train_time = pd.Series(np.nan, index=models)
-    else:
-        train_time = train_df["Training Time (s)"].reindex(models)
+    train_time = pd.Series(train_times).reindex(models)
     missing = train_time[train_time.isna()].index.tolist()
     if missing:
         print(

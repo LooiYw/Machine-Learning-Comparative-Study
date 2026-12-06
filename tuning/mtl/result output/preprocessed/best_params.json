@@ -1,0 +1,41 @@
+{
+  "model": "MTL_v7",
+  "best_trial": 26,
+  "objective": "val_RMSE",
+  "direction": "minimize",
+  "selection_rule": "lower validation RMSE, then earlier epoch / trial",
+  "batch_size": 512,
+  "sample_unit": "rating_interactions",
+  "best_params": {
+    "lr": 0.0019266055056269126,
+    "weight_decay": 0.0001804096627177313,
+    "hidden_dim": 64,
+    "optimizer": "AdamW",
+    "activation": "ELU",
+    "latent_dim": 64,
+    "like_loss_weight": 0.20922304168806782,
+    "batch_size": 512
+  },
+  "best_epoch": 19,
+  "max_epochs": 30,
+  "best_val_metrics": {
+    "RMSE": 0.8811666705044431,
+    "MAE": 0.6928925793636772,
+    "Accuracy": 0.44373681526879355,
+    "BinaryAccuracy": 0.6512432389198268,
+    "rating_count": 100021,
+    "Precision@20": 0.02682291666666665,
+    "Recall@20": 0.05892155616955554,
+    "NDCG@20": 0.041801756411330146,
+    "F1@20": 0.03043911262216528,
+    "ranking_users": 5760
+  },
+  "seed": 42,
+  "k": 20,
+  "data_fingerprint": "c082a6f64a2e3ba89bc7f12a9e9ebfa4ce7f609202eacbc22b8a35d092244aac",
+  "test_used_for_selection": false,
+  "session_seconds": 8681.175380599998,
+  "total_seconds": 8681.175380599998,
+  "total_time": "02:24:41",
+  "note": "Validation-selected parameters; retrained and evaluated after tuning. No model weights saved."
+}
